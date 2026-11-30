@@ -236,6 +236,46 @@ body {
     border-left-color: var(--accent);
 }
 
+.delete-session-btn {
+    background: none;
+    border: none;
+    color: var(--text-secondary);
+    font-size: 13px;
+    cursor: pointer;
+    opacity: 0;
+    transition: opacity 0.2s ease, color 0.2s ease;
+    padding: 2px 4px;
+}
+
+.history-item:hover .delete-session-btn {
+    opacity: 0.7;
+}
+
+.delete-session-btn:hover {
+    opacity: 1 !important;
+    color: #eb5757;
+}
+
+.delete-session-btn {
+    background: none;
+    border: none;
+    color: var(--text-secondary);
+    cursor: pointer;
+    padding: 2px 4px;
+    font-size: 11px;
+    opacity: 0;
+    transition: opacity 0.2s ease, color 0.2s ease;
+}
+
+.history-item:hover .delete-session-btn {
+    opacity: 0.7;
+}
+
+.delete-session-btn:hover {
+    opacity: 1 !important;
+    color: #eb5757;
+}
+
 .sidebar-footer {
     padding-top: 10px;
     border-top: 1px solid var(--border-color);
