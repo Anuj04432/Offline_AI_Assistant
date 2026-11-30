@@ -129,28 +129,29 @@
                     </div>
                     <h2>Local Ollama Not Detected</h2>
                     <p class="card-desc">
-                        This web app runs models directly on <strong>your own computer</strong> using your local Ollama daemon. We could not connect to <code>http://localhost:11434</code>.
+                        LocalMind runs models directly on <strong>your own computer</strong> using your local Ollama daemon. We could not reach <code>http://127.0.0.1:11434</code>.
                     </p>
 
                     <div class="command-box">
-                        <p class="box-label"><strong>Step 1:</strong> Start Ollama on your computer:</p>
+                        <p class="box-label"><strong>Method A (Zero Configuration):</strong> Start LocalMind Python server:</p>
                         <div class="code-snippet">
-                            <code>ollama serve</code>
-                            <button class="copy-btn" onclick="navigator.clipboard.writeText('ollama serve')">
+                            <code>python backend/main.py</code>
+                            <button class="copy-btn" onclick="navigator.clipboard.writeText('python backend/main.py')">
                                 <i class="fa-regular fa-copy"></i>
                             </button>
                         </div>
+                        <span style="font-size: 11px; color: var(--text-secondary); display: block; margin-top: 4px;">Then open <code>http://localhost:8000</code> in your browser.</span>
                     </div>
 
                     <div class="command-box">
-                        <p class="box-label"><strong>Step 2 (For Live Web Links):</strong> Allow web browser connections:</p>
+                        <p class="box-label"><strong>Method B (For Live Web Links on Render):</strong> Allow browser access to Ollama:</p>
                         <div class="code-snippet" style="font-size: 11px; margin-bottom: 6px;">
                             <code>[System.Environment]::SetEnvironmentVariable('OLLAMA_ORIGINS', '*', 'User')</code>
                             <button class="copy-btn" title="Copy Windows PowerShell command" onclick="navigator.clipboard.writeText('[System.Environment]::SetEnvironmentVariable(\'OLLAMA_ORIGINS\', \'*\', \'User\')')">
                                 <i class="fa-regular fa-copy"></i>
                             </button>
                         </div>
-                        <span style="font-size: 11px; color: var(--text-secondary); display: block;">Run in PowerShell once, then restart Ollama. (Mac/Linux: <code>export OLLAMA_ORIGINS="*"</code>)</span>
+                        <span style="font-size: 11px; color: var(--text-secondary); display: block;">Run in PowerShell once, restart Ollama (<code>ollama serve</code>), then click Re-check below.</span>
                     </div>
 
                     <div class="card-actions">
