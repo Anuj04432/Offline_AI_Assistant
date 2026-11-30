@@ -10,7 +10,9 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    const API_BASE = window.location.origin;
+    // Default local Ollama endpoint on the visitor's machine
+    const DEFAULT_OLLAMA_ENDPOINT = 'http://localhost:11434';
+    let ollamaEndpoint = localStorage.getItem('localmind_ollama_endpoint') || DEFAULT_OLLAMA_ENDPOINT;
 
     // DOM Elements
     const messageInput = document.getElementById('messageInput');
@@ -41,8 +43,6 @@ document.addEventListener('DOMContentLoaded', () => {
     // Onboarding buttons
     const recheckInstallBtn = document.getElementById('recheckInstallBtn');
     const retryServiceBtn = document.getElementById('retryServiceBtn');
-    const fileUploadBtn = document.getElementById('fileUploadBtn');
-    const hiddenFileInput = document.getElementById('hiddenFileInput');
 
     // Filter tabs
     const tabRecommended = document.getElementById('tabRecommended');
@@ -56,15 +56,22 @@ document.addEventListener('DOMContentLoaded', () => {
     const saveMemoryBtn = document.getElementById('saveMemoryBtn');
     const memoryList = document.getElementById('memoryList');
 
+    // Settings Modal Elements
+    const endpointSettingsBtn = document.getElementById('endpointSettingsBtn');
+    const endpointModal = document.getElementById('endpointModal');
+    const closeEndpointModalBtn = document.getElementById('closeEndpointModalBtn');
+    const endpointInput = document.getElementById('endpointInput');
+    const saveEndpointBtn = document.getElementById('saveEndpointBtn');
+
     let currentSessionId = null;
     let installedModels = [];
-    let systemHardware = null;
     let allCatalogModels = [];
     let activeCatalogFilter = 'recommended';
     let isGenerating = false;
+    let localSpecs = null;
 
     // =====================================================================
-    // VIEW ROUTING
+    // VIEW ROUTING & UTILS
     // =====================================================================
 
     function showView(viewId) {
@@ -78,7 +85,6 @@ document.addEventListener('DOMContentLoaded', () => {
             active.style.display = 'flex';
         }
 
-        // When switching back to chat, auto-scroll to bottom
         if (viewId === 'chatView') {
             scrollToBottom();
         }
@@ -96,17 +102,17 @@ document.addEventListener('DOMContentLoaded', () => {
         connectionLed.className = 'led';
         if (state === 'online') {
             connectionLed.classList.add('online');
-            connectionStatus.textContent = label || 'ONLINE';
+            connectionStatus.textContent = label || 'LOCAL OLLAMA ONLINE';
         } else if (state === 'warning') {
-            connectionStatus.textContent = label || 'STOPPED';
+            connectionStatus.textContent = label || 'OFFLINE / BLOCKED';
         } else {
             connectionLed.classList.add('offline');
-            connectionStatus.textContent = label || 'NOT INSTALLED';
+            connectionStatus.textContent = label || 'NOT DETECTED';
         }
     }
 
     function badgeForModel(name) {
-        if (!name) return 'Model';
+        if (!name) return 'Local';
         const n = name.toLowerCase();
         if (n.includes('coder')) return 'Code';
         if (n.includes('qwen')) return 'Fast';
@@ -126,74 +132,72 @@ document.addEventListener('DOMContentLoaded', () => {
         return parseFloat((bytes / Math.pow(k, i)).toFixed(1)) + ' ' + sizes[i];
     }
 
+    // Inspect user's client hardware via navigator API
+    function detectClientHardware() {
+        const cores = navigator.hardwareConcurrency || 4;
+        const memoryGb = navigator.deviceMemory || 8; // Available in Chromium
+        let tier = 'MEDIUM';
+        if (memoryGb < 7) tier = 'LIGHT';
+        else if (memoryGb > 16) tier = 'STRONG';
+
+        localSpecs = {
+            ram_total_gb: memoryGb,
+            cpu_physical_cores: cores,
+            cpu_logical_cores: cores,
+            hardware_tier: tier,
+        };
+
+        if (systemSpecsPill && specsSummaryText) {
+            systemSpecsPill.style.display = 'flex';
+            specsSummaryText.textContent = `${memoryGb} GB RAM (Est.) • ${cores} Cores • Tier ${tier}`;
+        }
+    }
+
     // =====================================================================
-    // PROVIDER & HARDWARE DIAGNOSTICS
+    // LOCAL DEVICE OLLAMA PROBING (CLIENT-SIDE)
     // =====================================================================
 
     async function checkProviderStatus() {
-        setConnectionState('warning', 'CHECKING...');
+        setConnectionState('warning', 'PROBING LOCAL...');
+        detectClientHardware();
+
         try {
-            const resp = await fetch(`${API_BASE}/api/status`);
+            // Direct request from visitor's browser to visitor's local Ollama daemon
+            const resp = await fetch(`${ollamaEndpoint}/api/tags`, {
+                method: 'GET',
+                headers: { 'Accept': 'application/json' }
+            });
+
+            if (!resp.ok) {
+                throw new Error(`Ollama returned status ${resp.status}`);
+            }
+
             const data = await resp.json();
+            const rawModels = data.models || [];
+            installedModels = rawModels.map(m => m.name);
 
-            // 1. Not installed
-            if (!data.ollama_installed) {
-                setConnectionState('offline', 'NOT INSTALLED');
-                showView('ollamaInstallView');
-                headerModelTitle.innerHTML = `Ollama <span class="model-badge">Not Installed</span>`;
-                return;
-            }
+            // Fetch Ollama version if available
+            let version = 'Ready';
+            try {
+                const vResp = await fetch(`${ollamaEndpoint}/api/version`);
+                if (vResp.ok) {
+                    const vData = await vResp.json();
+                    version = `v${vData.version}`;
+                }
+            } catch (e) {}
 
-            // 2. Installed but service stopped
-            if (!data.service_running) {
-                setConnectionState('warning', 'SERVICE STOPPED');
-                showView('ollamaServiceView');
-                headerModelTitle.innerHTML = `Ollama <span class="model-badge">Stopped</span>`;
-                return;
-            }
+            setConnectionState('online', `ONLINE (${version})`);
 
-            // 3. Service online: fetch hardware & models
-            setConnectionState('online', `ONLINE (v${data.version || ''})`);
-            await loadHardwareSpecs();
-            await loadModels();
-
-        } catch (err) {
-            console.error('Failed to query status:', err);
-            setConnectionState('offline', 'OFFLINE');
-            showView('ollamaServiceView');
-        }
-    }
-
-    async function loadHardwareSpecs() {
-        try {
-            const resp = await fetch(`${API_BASE}/api/hardware`);
-            systemHardware = await resp.json();
-
-            if (systemSpecsPill && specsSummaryText) {
-                systemSpecsPill.style.display = 'flex';
-                specsSummaryText.textContent = `${systemHardware.ram_total_gb} GB RAM • Tier ${systemHardware.hardware_tier}`;
-            }
-        } catch (err) {
-            console.error('Failed to load hardware:', err);
-        }
-    }
-
-    async function loadModels() {
-        try {
-            const resp = await fetch(`${API_BASE}/api/models`);
-            const data = await resp.json();
-            installedModels = data.models || [];
-
-            // Case A: No models downloaded -> show hardware & recommender hub
+            // Check if models exist on user's machine
             if (installedModels.length === 0) {
                 showView('noModelsView');
-                modelSelect.innerHTML = '<option value="">No models installed</option>';
+                modelSelect.innerHTML = '<option value="">No local models</option>';
                 headerModelTitle.innerHTML = `No Models <span class="model-badge">Download One</span>`;
-                await renderHardwareAndRecommendations();
+                renderHardwareAndRecommendations();
                 return;
             }
 
-            // Case B: Models present -> populate dropdown and show chat
+            // Populate models dropdown
             modelSelect.innerHTML = '';
             installedModels.forEach(m => {
                 const opt = document.createElement('option');
@@ -202,75 +206,166 @@ document.addEventListener('DOMContentLoaded', () => {
                 modelSelect.appendChild(opt);
             });
 
-            // Auto-select default or first model
-            const targetModel = data.default_model || installedModels[0];
-            modelSelect.value = targetModel;
-            headerModelTitle.innerHTML = `${targetModel} <span class="model-badge">${badgeForModel(targetModel)}</span>`;
+            const defaultModel = installedModels[0];
+            modelSelect.value = defaultModel;
+            headerModelTitle.innerHTML = `${defaultModel} <span class="model-badge">${badgeForModel(defaultModel)}</span>`;
 
             showView('chatView');
-            fetchSessions();
+            renderSavedSessions();
 
         } catch (err) {
-            console.error('Failed to load models:', err);
-            showView('noModelsView');
-            await renderHardwareAndRecommendations();
+            console.warn('Could not connect to local Ollama:', err);
+            setConnectionState('warning', 'NOT DETECTED / CORS');
+            showView('ollamaServiceView');
+            headerModelTitle.innerHTML = `Local Ollama <span class="model-badge">Offline</span>`;
         }
     }
 
     // =====================================================================
-    // HARDWARE & RECOMMENDATIONS RENDERER
+    // CATALOG & RECOMMENDATIONS (RUNNING LOCALLY ON USER'S CAPACITY)
     // =====================================================================
 
-    async function renderHardwareAndRecommendations() {
+    const STATIC_CATALOG = [
+        {
+            id: "llama3.2:1b",
+            name: "Llama 3.2 (1B)",
+            download_size: "1.3 GB",
+            min_ram_gb: 4.0,
+            recommended_ram_gb: 6.0,
+            tag: "Light",
+            description: "Ultra-compact and ultra-fast. Runs smoothly on any laptop with low memory footprint.",
+            pull_command: "ollama run llama3.2:1b"
+        },
+        {
+            id: "llama3.2:3b",
+            name: "Llama 3.2 (3B)",
+            download_size: "2.0 GB",
+            min_ram_gb: 6.0,
+            recommended_ram_gb: 8.0,
+            tag: "Smart",
+            description: "Meta's lightweight powerhouse. Crisp reasoning, summaries, and everyday chat.",
+            pull_command: "ollama run llama3.2:3b"
+        },
+        {
+            id: "qwen2.5:3b",
+            name: "Qwen 2.5 (3B)",
+            download_size: "1.9 GB",
+            min_ram_gb: 6.0,
+            recommended_ram_gb: 8.0,
+            tag: "Fast",
+            description: "Fast inference and strong multilingual abilities with low resource demand.",
+            pull_command: "ollama run qwen2.5:3b"
+        },
+        {
+            id: "qwen2.5-coder:7b",
+            name: "Qwen 2.5 Coder (7B)",
+            download_size: "4.7 GB",
+            min_ram_gb: 8.0,
+            recommended_ram_gb: 12.0,
+            tag: "Code",
+            description: "The gold standard for local coding, refactoring, and technical explanations.",
+            pull_command: "ollama run qwen2.5-coder:7b"
+        },
+        {
+            id: "llama3.1:8b",
+            name: "Llama 3.1 (8B)",
+            download_size: "4.7 GB",
+            min_ram_gb: 8.0,
+            recommended_ram_gb: 12.0,
+            tag: "Smart",
+            description: "Top-tier open-weights general intelligence model from Meta.",
+            pull_command: "ollama run llama3.1:8b"
+        },
+        {
+            id: "mistral:7b",
+            name: "Mistral (7B)",
+            download_size: "4.1 GB",
+            min_ram_gb: 8.0,
+            recommended_ram_gb: 12.0,
+            tag: "Fast",
+            description: "Reliable, snappy, and very popular for general conversation.",
+            pull_command: "ollama run mistral:7b"
+        },
+        {
+            id: "gemma2:9b",
+            name: "Gemma 2 (9B)",
+            download_size: "5.5 GB",
+            min_ram_gb: 10.0,
+            recommended_ram_gb: 16.0,
+            tag: "Precise",
+            description: "Google's high-precision model known for factual accuracy and depth.",
+            pull_command: "ollama run gemma2:9b"
+        },
+        {
+            id: "qwen2.5-coder:14b",
+            name: "Qwen 2.5 Coder (14B)",
+            download_size: "9.0 GB",
+            min_ram_gb: 16.0,
+            recommended_ram_gb: 24.0,
+            tag: "Power",
+            description: "Heavyweight coding model for complex multi-file development. Requires 16GB+ RAM.",
+            pull_command: "ollama run qwen2.5-coder:14b"
+        }
+    ];
+
+    function renderHardwareAndRecommendations() {
         const specsGrid = document.getElementById('specsGrid');
         const summaryText = document.getElementById('hardwareSummaryText');
 
-        if (!systemHardware) {
-            await loadHardwareSpecs();
-        }
+        const userRam = localSpecs ? localSpecs.ram_total_gb : 8.0;
+        const userCores = localSpecs ? localSpecs.cpu_physical_cores : 4;
+        const userTier = localSpecs ? localSpecs.hardware_tier : 'MEDIUM';
 
-        // Render hardware diagnostic cards
-        if (specsGrid && systemHardware) {
+        if (specsGrid) {
             specsGrid.innerHTML = `
                 <div class="spec-card">
-                    <span class="spec-val">${systemHardware.ram_total_gb} GB</span>
-                    <span class="spec-label">Total System RAM</span>
+                    <span class="spec-val">${userRam} GB</span>
+                    <span class="spec-label">Detected Device RAM</span>
                 </div>
                 <div class="spec-card">
-                    <span class="spec-val">${systemHardware.ram_available_gb} GB</span>
-                    <span class="spec-label">Available Free RAM</span>
-                </div>
-                <div class="spec-card">
-                    <span class="spec-val">${systemHardware.cpu_physical_cores} Cores / ${systemHardware.cpu_logical_cores}T</span>
+                    <span class="spec-val">${userCores} Cores</span>
                     <span class="spec-label">CPU Cores</span>
                 </div>
                 <div class="spec-card">
-                    <span class="spec-val">${systemHardware.hardware_tier}</span>
+                    <span class="spec-val">${userTier}</span>
                     <span class="spec-label">Hardware Tier</span>
+                </div>
+                <div class="spec-card">
+                    <span class="spec-val" style="font-size: 13px; word-break: break-all;">${ollamaEndpoint}</span>
+                    <span class="spec-label">Ollama Host Target</span>
                 </div>
             `;
         }
 
-        // Fetch recommendations from backend
-        try {
-            const resp = await fetch(`${API_BASE}/api/recommendations`);
-            const data = await resp.json();
-
-            if (summaryText) {
-                summaryText.innerHTML = `
-                    <strong>${data.summary}</strong><br>
-                    <span style="font-size: 12px; color: var(--text-secondary); margin-top: 4px; display: inline-block;">
-                        <i class="fa-solid fa-circle-info"></i> Suitability badges are calculated dynamically by comparing each model's memory footprint against your ${systemHardware.ram_total_gb} GB RAM.
-                    </span>
-                `;
-            }
-
-            allCatalogModels = data.models || [];
-            filterAndDisplayModels();
-
-        } catch (err) {
-            console.error('Failed to fetch recommendations:', err);
+        if (summaryText) {
+            summaryText.innerHTML = `
+                <strong>Running on your device: Models will be downloaded directly to your computer and executed on your ${userRam} GB RAM.</strong><br>
+                <span style="font-size: 12px; color: var(--text-secondary); margin-top: 4px; display: inline-block;">
+                    <i class="fa-solid fa-circle-info"></i> Green badges indicate models that will run smoothly with your available memory.
+                </span>
+            `;
         }
+
+        // Score models against visitor RAM
+        allCatalogModels = STATIC_CATALOG.map(m => {
+            const copy = Object.assign({}, m);
+            if (userRam >= m.recommended_ram_gb) {
+                copy.suitability = 'optimal';
+                copy.badge_color = 'green';
+                copy.badge_label = 'Optimal';
+            } else if (userRam >= m.min_ram_gb) {
+                copy.suitability = 'compatible';
+                copy.badge_color = 'yellow';
+                copy.badge_label = 'Compatible';
+            } else {
+                copy.suitability = 'heavy';
+                copy.badge_color = 'red';
+                copy.badge_label = 'High RAM Demand';
+            }
+            return copy;
+        });
+
+        filterAndDisplayModels();
     }
 
     function filterAndDisplayModels() {
@@ -282,13 +377,14 @@ document.addEventListener('DOMContentLoaded', () => {
             filtered = allCatalogModels.filter(m => m.suitability === 'optimal' || m.suitability === 'compatible');
         }
 
+        const userRam = localSpecs ? localSpecs.ram_total_gb : 8.0;
+
         modelsGrid.innerHTML = '';
         filtered.forEach(model => {
             const card = document.createElement('div');
             card.className = 'model-card';
 
-            const isAlreadyInstalled = installedModels.includes(model.id);
-            const userRam = systemHardware ? systemHardware.ram_total_gb : 8.0;
+            const isAlreadyInstalled = installedModels.some(m => m.startsWith(model.id) || model.id.startsWith(m));
 
             card.innerHTML = `
                 <div class="model-card-top">
@@ -303,24 +399,24 @@ document.addEventListener('DOMContentLoaded', () => {
                     </div>
                     <p class="model-desc">${model.description}</p>
                     <div style="margin-top: 10px; font-size: 11px; font-family: var(--font-mono); color: var(--text-secondary); background: var(--bg-color); padding: 6px 10px; border-radius: 4px; border: 1px solid var(--border-color);">
-                        <i class="fa-solid fa-calculator"></i> RAM Math: Requires ${model.recommended_ram_gb}GB | Your PC: ${userRam}GB (${model.suitability.toUpperCase()})
+                        <i class="fa-solid fa-calculator"></i> RAM Math: Requires ${model.recommended_ram_gb}GB | Your Device: ${userRam}GB (${model.suitability.toUpperCase()})
                     </div>
                 </div>
 
                 <div class="model-card-actions">
                     ${isAlreadyInstalled ? `
                         <button class="btn secondary-btn" disabled style="opacity: 0.7; justify-content: center;">
-                            <i class="fa-solid fa-check"></i> Already Installed
+                            <i class="fa-solid fa-check"></i> Installed on Device
                         </button>
                     ` : `
                         <button class="download-model-btn" data-model="${model.id}">
-                            <i class="fa-solid fa-cloud-arrow-down"></i> Download Model (${model.download_size})
+                            <i class="fa-solid fa-cloud-arrow-down"></i> Pull to My Machine (${model.download_size})
                         </button>
                         <div class="download-progress-container" id="prog-${model.id.replace(/[:.]/g, '-')}" style="display: none;">
                             <div class="download-progress-bar">
                                 <div class="progress-fill" style="width: 0%;"></div>
                             </div>
-                            <div class="progress-text">Preparing download...</div>
+                            <div class="progress-text">Connecting to local daemon...</div>
                         </div>
                     `}
 
@@ -333,7 +429,6 @@ document.addEventListener('DOMContentLoaded', () => {
                 </div>
             `;
 
-            // Wire download button
             const dlBtn = card.querySelector('.download-model-btn');
             if (dlBtn) {
                 dlBtn.addEventListener('click', () => {
@@ -346,27 +441,24 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // =====================================================================
-    // MODEL DOWNLOADER (STREAMING PROGRESS)
-    // =====================================================================
-
+    // Direct local download via Ollama /api/pull
     async function downloadModel(modelId, btn, progressContainer) {
         btn.classList.add('downloading');
-        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Downloading...`;
+        btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Pulling locally...`;
         if (progressContainer) progressContainer.style.display = 'block';
 
         const fill = progressContainer ? progressContainer.querySelector('.progress-fill') : null;
         const text = progressContainer ? progressContainer.querySelector('.progress-text') : null;
 
         try {
-            const response = await fetch(`${API_BASE}/api/pull`, {
+            const response = await fetch(`${ollamaEndpoint}/api/pull`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ model: modelId }),
+                body: JSON.stringify({ name: modelId, stream: true }),
             });
 
             if (!response.ok) {
-                throw new Error(`Server returned ${response.status}`);
+                throw new Error(`Ollama returned HTTP ${response.status}`);
             }
 
             const reader = response.body.getReader();
@@ -386,92 +478,138 @@ document.addEventListener('DOMContentLoaded', () => {
                     try {
                         const chunk = JSON.parse(line);
                         const status = chunk.status || '';
-                        const pct = chunk.percent || 0;
+                        const completed = chunk.completed || 0;
+                        const total = chunk.total || 0;
+                        const pct = (total > 0) ? Math.round((completed / total) * 100) : 0;
 
-                        if (fill) fill.style.width = `${pct}%`;
+                        if (fill && pct > 0) fill.style.width = `${pct}%`;
                         if (text) {
-                            if (chunk.total > 0) {
-                                text.textContent = `${status} ${pct}% (${formatBytes(chunk.completed)} / ${formatBytes(chunk.total)})`;
+                            if (total > 0) {
+                                text.textContent = `${status} ${pct}% (${formatBytes(completed)} / ${formatBytes(total)})`;
                             } else {
                                 text.textContent = status;
                             }
                         }
 
-                        if (chunk.done) {
-                            if (text) text.textContent = 'Download Complete! Loading model...';
+                        if (status === 'success') {
+                            if (text) text.textContent = 'Pull Complete! Loading model...';
                             if (fill) fill.style.width = '100%';
                         }
-                    } catch (e) {
-                        // ignore malformed JSON chunk
-                    }
+                    } catch (e) {}
                 }
             }
 
-            // Successfully downloaded
-            btn.innerHTML = `<i class="fa-solid fa-circle-check"></i> Download Complete!`;
+            btn.innerHTML = `<i class="fa-solid fa-circle-check"></i> Downloaded!`;
             setTimeout(async () => {
                 await checkProviderStatus();
             }, 1000);
 
         } catch (err) {
-            console.error('Model download error:', err);
+            console.error('Local pull error:', err);
             btn.classList.remove('downloading');
-            btn.innerHTML = `<i class="fa-solid fa-rotate-left"></i> Retry Download`;
-            if (text) text.textContent = `Download failed: ${err.message}`;
+            btn.innerHTML = `<i class="fa-solid fa-rotate-left"></i> Retry`;
+            if (text) text.textContent = `Error: ${err.message}. Ensure OLLAMA_ORIGINS="*" is set.`;
         }
     }
 
     // =====================================================================
-    // CHAT SESSIONS & NAVIGATION
+    // CLIENT-SIDE STORAGE: PRIVATE SESSIONS & MEMORIES (100% PRIVATE)
     // =====================================================================
 
-    async function fetchSessions() {
+    function getStoredSessions() {
         try {
-            const resp = await fetch(`${API_BASE}/api/sessions`);
-            const data = await resp.json();
-            historyList.innerHTML = '';
-            if (data.sessions && data.sessions.length > 0) {
-                data.sessions.forEach(session => {
-                    const li = document.createElement('li');
-                    li.className = 'history-item';
-                    if (session.session_id === currentSessionId) li.classList.add('active');
-                    li.innerHTML = `<i class="fa-regular fa-message"></i> <span>${session.title}</span>`;
-                    li.addEventListener('click', () => loadSession(session.session_id));
-                    historyList.appendChild(li);
+            return JSON.parse(localStorage.getItem('localmind_sessions') || '[]');
+        } catch (e) {
+            return [];
+        }
+    }
+
+    function saveStoredSessions(sessions) {
+        localStorage.setItem('localmind_sessions', JSON.stringify(sessions));
+    }
+
+    function getStoredMemories() {
+        try {
+            return JSON.parse(localStorage.getItem('localmind_memories') || '[]');
+        } catch (e) {
+            return [];
+        }
+    }
+
+    function saveStoredMemories(memories) {
+        localStorage.setItem('localmind_memories', JSON.stringify(memories));
+    }
+
+    function renderSavedSessions() {
+        const sessions = getStoredSessions();
+        historyList.innerHTML = '';
+
+        if (sessions.length > 0) {
+            sessions.forEach(session => {
+                const li = document.createElement('li');
+                li.className = 'history-item';
+                if (session.id === currentSessionId) li.classList.add('active');
+                li.innerHTML = `
+                    <i class="fa-regular fa-message"></i>
+                    <span>${session.title}</span>
+                    <button class="delete-session-btn" title="Delete chat" data-id="${session.id}">
+                        <i class="fa-solid fa-xmark"></i>
+                    </button>
+                `;
+
+                li.addEventListener('click', (e) => {
+                    if (e.target.closest('.delete-session-btn')) return;
+                    loadSession(session.id);
                 });
-            } else {
-                historyList.innerHTML = '<div class="empty-log">No sessions logged yet</div>';
-            }
-        } catch (err) {
-            console.error('Error fetching sessions:', err);
+
+                const delBtn = li.querySelector('.delete-session-btn');
+                delBtn.addEventListener('click', (e) => {
+                    e.stopPropagation();
+                    deleteSession(session.id);
+                });
+
+                historyList.appendChild(li);
+            });
+        } else {
+            historyList.innerHTML = '<div class="empty-log">No sessions logged yet</div>';
         }
     }
 
-    async function loadSession(sessionId) {
-        try {
-            const resp = await fetch(`${API_BASE}/api/sessions/${sessionId}`);
-            if (!resp.ok) return;
-            const data = await resp.json();
+    function loadSession(sessionId) {
+        const sessions = getStoredSessions();
+        const found = sessions.find(s => s.id === sessionId);
+        if (!found) return;
 
-            currentSessionId = sessionId;
-            showView('chatView'); // Explicitly transition to chat view
+        currentSessionId = sessionId;
+        showView('chatView');
 
-            welcomeScreen.style.display = 'none';
-            messagesWrapper.style.display = 'flex';
+        welcomeScreen.style.display = 'none';
+        messagesWrapper.style.display = 'flex';
+        messagesWrapper.innerHTML = '';
+
+        found.messages.forEach(msg => {
+            if (msg.role !== 'system') {
+                addMessageToUI(msg.role === 'assistant' ? parseMarkdown(msg.content) : msg.content, msg.role);
+            }
+        });
+
+        scrollToBottom();
+        renderSavedSessions();
+        if (window.innerWidth <= 768) sidebar.classList.remove('open');
+    }
+
+    function deleteSession(sessionId) {
+        let sessions = getStoredSessions();
+        sessions = sessions.filter(s => s.id !== sessionId);
+        saveStoredSessions(sessions);
+
+        if (currentSessionId === sessionId) {
+            currentSessionId = null;
+            welcomeScreen.style.display = 'flex';
+            messagesWrapper.style.display = 'none';
             messagesWrapper.innerHTML = '';
-
-            data.history.forEach(msg => {
-                if (msg.role !== 'system') {
-                    addMessageToUI(msg.role === 'assistant' ? parseMarkdown(msg.content) : msg.content, msg.role);
-                }
-            });
-
-            scrollToBottom();
-            fetchSessions();
-            if (window.innerWidth <= 768) sidebar.classList.remove('open');
-        } catch (err) {
-            console.error('Error loading session:', err);
         }
+        renderSavedSessions();
     }
 
     function parseMarkdown(text) {
@@ -514,37 +652,74 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // =====================================================================
-    // REAL-TIME TOKEN STREAMING CHAT
+    // REAL-TIME DIRECT LOCAL CHAT (STREAMING TO CLIENT'S OLLAMA)
     // =====================================================================
 
-    async function sendMessageToBackend(text) {
+    async function sendMessageDirectToOllama(text) {
         if (isGenerating) return;
         isGenerating = true;
 
         const selectedModel = modelSelect.value;
         if (!selectedModel) {
-            addMessageToUI('Please select an active model first.', 'assistant');
+            addMessageToUI('Please select an installed model first.', 'assistant');
             isGenerating = false;
             return;
         }
+
+        // Initialize session if new
+        let sessions = getStoredSessions();
+        let session = sessions.find(s => s.id === currentSessionId);
+        if (!session) {
+            currentSessionId = 'session_' + Date.now();
+            session = {
+                id: currentSessionId,
+                title: text.slice(0, 30) + (text.length > 30 ? '...' : ''),
+                model: selectedModel,
+                updated_at: new Date().toISOString(),
+                messages: []
+            };
+            sessions.unshift(session);
+        }
+
+        // Add user turn to session history
+        session.messages.push({ role: 'user', content: text });
+        session.updated_at = new Date().toISOString();
+        saveStoredSessions(sessions);
+
+        // Build system prompt with Frontier Memories
+        const memories = getStoredMemories();
+        let memoryInstruction = '';
+        if (memories.length > 0) {
+            const memoryLines = memories.map(m => `- ${m.fact}`).join('\n');
+            memoryInstruction = `\n\n[Persistent Long-Term Memories about the User & Preferences]:\n${memoryLines}\nUse these memories to maintain context and personalization across chats.`;
+        }
+
+        const baseSystemPrompt = "You are LocalMind, an intelligent offline AI assistant running locally on the user's computer. Answer clearly, accurately, and concisely.";
+        const fullSystemPrompt = baseSystemPrompt + memoryInstruction;
+
+        // Build conversation turns for Ollama
+        const ollamaMessages = [
+            { role: 'system', content: fullSystemPrompt },
+            ...session.messages
+        ];
 
         const contentEl = createAssistantStreamingMessage();
         let fullResponse = '';
 
         try {
-            const response = await fetch(`${API_BASE}/api/chat`, {
+            // Direct call from browser to user's local Ollama endpoint!
+            const response = await fetch(`${ollamaEndpoint}/api/chat`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
-                    message: text,
                     model: selectedModel,
-                    session_id: currentSessionId,
-                    stream: true,
+                    messages: ollamaMessages,
+                    stream: true
                 }),
             });
 
             if (!response.ok) {
-                throw new Error(`Server returned ${response.status}`);
+                throw new Error(`Local Ollama returned HTTP ${response.status}`);
             }
 
             const reader = response.body.getReader();
@@ -560,37 +735,39 @@ document.addEventListener('DOMContentLoaded', () => {
                 buffer = lines.pop();
 
                 for (const line of lines) {
-                    const trimmed = line.trim();
-                    if (!trimmed || !trimmed.startsWith('data: ')) continue;
-                    const eventData = trimmed.replace('data: ', '');
-
-                    if (eventData === '[DONE]') {
-                        break;
-                    }
-
+                    if (!line.trim()) continue;
                     try {
-                        const parsed = JSON.parse(eventData);
-                        if (parsed.type === 'meta') {
-                            currentSessionId = parsed.session_id;
-                        } else if (parsed.type === 'token') {
-                            fullResponse += parsed.token;
+                        const chunk = JSON.parse(line);
+                        const token = chunk.message ? chunk.message.content : '';
+                        if (token) {
+                            fullResponse += token;
                             contentEl.innerHTML = parseMarkdown(fullResponse) + '<span class="typing-cursor">▋</span>';
                             scrollToBottom();
                         }
-                    } catch (e) {
-                        // ignore partial event parsing
-                    }
+                        if (chunk.done) break;
+                    } catch (e) {}
                 }
             }
 
-            // Finished streaming: remove cursor
+            // Finish stream
             contentEl.innerHTML = parseMarkdown(fullResponse);
             scrollToBottom();
-            fetchSessions();
+
+            // Save assistant turn
+            session.messages.push({ role: 'assistant', content: fullResponse });
+            saveStoredSessions(sessions);
+            renderSavedSessions();
 
         } catch (err) {
-            console.error('Chat error:', err);
-            contentEl.innerHTML = `<span style="color: #eb5757;"><i class="fa-solid fa-triangle-exclamation"></i> Error communicating with local model: ${err.message}</span>`;
+            console.error('Chat execution error:', err);
+            contentEl.innerHTML = `
+                <div style="color: #eb5757; background: rgba(235, 87, 87, 0.1); padding: 12px; border-radius: 8px; border: 1px solid rgba(235, 87, 87, 0.3);">
+                    <strong><i class="fa-solid fa-triangle-exclamation"></i> Could not reach local model at ${ollamaEndpoint}</strong><br>
+                    <span style="font-size: 13px; color: var(--text-secondary); margin-top: 4px; display: inline-block;">
+                        ${err.message}. If running from a live web link, ensure you have enabled <code>OLLAMA_ORIGINS="*"</code> in your local terminal.
+                    </span>
+                </div>
+            `;
         } finally {
             isGenerating = false;
         }
@@ -610,64 +787,55 @@ document.addEventListener('DOMContentLoaded', () => {
         sendBtn.classList.remove('active');
         sendBtn.setAttribute('disabled', 'true');
 
-        sendMessageToBackend(text);
+        sendMessageDirectToOllama(text);
     }
 
     // =====================================================================
-    // PERSISTENT FRONTIER MEMORY MANAGEMENT
+    // PERSISTENT FRONTIER MEMORY MANAGEMENT (CLIENT-SIDE)
     // =====================================================================
 
-    async function loadMemories() {
-        try {
-            const resp = await fetch(`${API_BASE}/api/memories`);
-            const data = await resp.json();
-            memoryList.innerHTML = '';
+    function renderMemories() {
+        const memories = getStoredMemories();
+        memoryList.innerHTML = '';
 
-            if (data.memories && data.memories.length > 0) {
-                data.memories.forEach(mem => {
-                    const item = document.createElement('div');
-                    item.className = 'memory-item';
-                    item.innerHTML = `
-                        <span>${mem.fact}</span>
-                        <button class="memory-del-btn" title="Delete memory" data-id="${mem.id}">
-                            <i class="fa-solid fa-trash-can"></i>
-                        </button>
-                    `;
-                    item.querySelector('.memory-del-btn').addEventListener('click', async () => {
-                        await deleteMemory(mem.id);
-                    });
-                    memoryList.appendChild(item);
+        if (memories.length > 0) {
+            memories.forEach(mem => {
+                const item = document.createElement('div');
+                item.className = 'memory-item';
+                item.innerHTML = `
+                    <span>${mem.fact}</span>
+                    <button class="memory-del-btn" title="Delete memory" data-id="${mem.id}">
+                        <i class="fa-solid fa-trash-can"></i>
+                    </button>
+                `;
+                item.querySelector('.memory-del-btn').addEventListener('click', () => {
+                    deleteMemory(mem.id);
                 });
-            } else {
-                memoryList.innerHTML = '<div class="empty-memory">No memories saved yet. Add a preference above to test cross-session memory!</div>';
-            }
-        } catch (err) {
-            console.error('Failed to load memories:', err);
-        }
-    }
-
-    async function addMemory(fact) {
-        if (!fact.trim()) return;
-        try {
-            await fetch(`${API_BASE}/api/memories`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ fact: fact.trim() }),
+                memoryList.appendChild(item);
             });
-            newMemoryInput.value = '';
-            await loadMemories();
-        } catch (err) {
-            console.error('Failed to save memory:', err);
+        } else {
+            memoryList.innerHTML = '<div class="empty-memory">No memories saved yet. Add a preference above to test cross-session memory!</div>';
         }
     }
 
-    async function deleteMemory(memId) {
-        try {
-            await fetch(`${API_BASE}/api/memories/${memId}`, { method: 'DELETE' });
-            await loadMemories();
-        } catch (err) {
-            console.error('Failed to delete memory:', err);
-        }
+    function addMemory(fact) {
+        if (!fact.trim()) return;
+        const memories = getStoredMemories();
+        memories.unshift({
+            id: 'mem_' + Date.now(),
+            fact: fact.trim(),
+            created_at: new Date().toISOString()
+        });
+        saveStoredMemories(memories);
+        newMemoryInput.value = '';
+        renderMemories();
+    }
+
+    function deleteMemory(memId) {
+        let memories = getStoredMemories();
+        memories = memories.filter(m => m.id !== memId);
+        saveStoredMemories(memories);
+        renderMemories();
     }
 
     // =====================================================================
@@ -703,7 +871,7 @@ document.addEventListener('DOMContentLoaded', () => {
         messagesWrapper.style.display = 'none';
         messagesWrapper.innerHTML = '';
         showView('chatView');
-        fetchSessions();
+        renderSavedSessions();
         if (window.innerWidth <= 768) sidebar.classList.remove('open');
     });
 
@@ -721,9 +889,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Hardware Hub Navigation
     if (exploreModelsBtn) {
-        exploreModelsBtn.addEventListener('click', async () => {
+        exploreModelsBtn.addEventListener('click', () => {
             showView('noModelsView');
-            await renderHardwareAndRecommendations();
+            renderHardwareAndRecommendations();
             if (window.innerWidth <= 768) sidebar.classList.remove('open');
         });
     }
@@ -753,9 +921,9 @@ document.addEventListener('DOMContentLoaded', () => {
 
     // Memory Modal Wiring
     if (manageMemoryBtn && memoryModal) {
-        manageMemoryBtn.addEventListener('click', async () => {
+        manageMemoryBtn.addEventListener('click', () => {
             memoryModal.style.display = 'flex';
-            await loadMemories();
+            renderMemories();
             if (window.innerWidth <= 768) sidebar.classList.remove('open');
         });
     }
@@ -786,34 +954,38 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Document attachment
-    if (fileUploadBtn && hiddenFileInput) {
-        fileUploadBtn.addEventListener('click', () => hiddenFileInput.click());
-        hiddenFileInput.addEventListener('change', async (e) => {
-            const file = e.target.files[0];
-            if (!file) return;
+    // Endpoint Settings Modal Wiring
+    if (endpointSettingsBtn && endpointModal) {
+        endpointSettingsBtn.addEventListener('click', () => {
+            endpointInput.value = ollamaEndpoint;
+            endpointModal.style.display = 'flex';
+            if (window.innerWidth <= 768) sidebar.classList.remove('open');
+        });
+    }
 
-            welcomeScreen.style.display = 'none';
-            messagesWrapper.style.display = 'flex';
-            addMessageToUI(`[Uploading file: ${file.name}...]`, 'user');
+    if (closeEndpointModalBtn && endpointModal) {
+        closeEndpointModalBtn.addEventListener('click', () => {
+            endpointModal.style.display = 'none';
+        });
+    }
 
-            const formData = new FormData();
-            formData.append('file', file);
-            if (currentSessionId) formData.append('session_id', currentSessionId);
-            formData.append('model', modelSelect.value);
-
-            try {
-                const resp = await fetch(`${API_BASE}/upload`, {
-                    method: 'POST',
-                    body: formData,
-                });
-                const data = await resp.json();
-                if (data.session_id) currentSessionId = data.session_id;
-                addMessageToUI(parseMarkdown(data.response || 'File processed.'), 'assistant');
-                fetchSessions();
-            } catch (err) {
-                addMessageToUI(`Error uploading file: ${err.message}`, 'assistant');
+    if (endpointModal) {
+        endpointModal.addEventListener('click', (e) => {
+            if (e.target === endpointModal) {
+                endpointModal.style.display = 'none';
             }
+        });
+    }
+
+    if (saveEndpointBtn && endpointInput) {
+        saveEndpointBtn.addEventListener('click', () => {
+            let val = endpointInput.value.trim();
+            if (!val) val = DEFAULT_OLLAMA_ENDPOINT;
+            if (val.endsWith('/')) val = val.slice(0, -1);
+            ollamaEndpoint = val;
+            localStorage.setItem('localmind_ollama_endpoint', ollamaEndpoint);
+            endpointModal.style.display = 'none';
+            checkProviderStatus();
         });
     }
 
