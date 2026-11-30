@@ -352,6 +352,16 @@ async def upload_file(
 
 
 # =====================================================================
+# HEALTH CHECK & RENDER COMPATIBILITY
+# =====================================================================
+
+@app.get("/health")
+def health_check():
+    """Health check endpoint for Render / cloud monitoring."""
+    return {"status": "healthy", "service": "LocalMind"}
+
+
+# =====================================================================
 # STATIC FRONTEND SERVING
 # =====================================================================
 
@@ -362,4 +372,5 @@ if frontend_dir.exists() and frontend_dir.is_dir():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("main:app", host="127.0.0.1", port=8000, reload=True)
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run("main:app", host="0.0.0.0", port=port)
