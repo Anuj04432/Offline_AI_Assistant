@@ -10,9 +10,10 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Default local Ollama endpoint on the visitor's machine
-    const DEFAULT_OLLAMA_ENDPOINT = 'http://localhost:11434';
+    // Default local Ollama endpoint on visitor's machine (prefer IPv4 127.0.0.1 on Windows)
+    const DEFAULT_OLLAMA_ENDPOINT = 'http://127.0.0.1:11434';
     let ollamaEndpoint = localStorage.getItem('localmind_ollama_endpoint') || DEFAULT_OLLAMA_ENDPOINT;
+    let connectionMode = 'backend_proxy'; // 'backend_proxy' (FastAPI host) or 'direct_client' (Render / standalone)
 
     // DOM Elements
     const messageInput = document.getElementById('messageInput');
@@ -157,68 +158,133 @@ document.addEventListener('DOMContentLoaded', () => {
     // LOCAL DEVICE OLLAMA PROBING (CLIENT-SIDE)
     // =====================================================================
 
+    function handleModelsLoaded(version) {
+        setConnectionState('online', `ONLINE (${version || 'Ready'})`);
+
+        if (installedModels.length === 0) {
+            showView('noModelsView');
+            modelSelect.innerHTML = '<option value="">No local models</option>';
+            headerModelTitle.innerHTML = `No Models <span class="model-badge">Download One</span>`;
+            renderHardwareAndRecommendations();
+            return;
+        }
+
+        // Populate models dropdown
+        modelSelect.innerHTML = '';
+        installedModels.forEach(m => {
+            const opt = document.createElement('option');
+            opt.value = m;
+            opt.textContent = m;
+            modelSelect.appendChild(opt);
+        });
+
+        const defaultModel = installedModels[0];
+        modelSelect.value = defaultModel;
+        headerModelTitle.innerHTML = `${defaultModel} <span class="model-badge">${badgeForModel(defaultModel)}</span>`;
+
+        showView('chatView');
+        renderSavedSessions();
+    }
+
     async function checkProviderStatus() {
         setConnectionState('warning', 'PROBING LOCAL...');
         detectClientHardware();
 
+        // TIER 1: Try Backend API (/api/status & /api/models)
+        // When running LocalMind locally via `python backend/main.py`, the backend runs on port 8000
+        // and proxies to Ollama without any browser CORS or IPv6 issues.
         try {
-            // Direct request from visitor's browser to visitor's local Ollama daemon
-            const resp = await fetch(`${ollamaEndpoint}/api/tags`, {
+            const statusResp = await fetch('/api/status', {
                 method: 'GET',
                 headers: { 'Accept': 'application/json' }
             });
 
-            if (!resp.ok) {
-                throw new Error(`Ollama returned status ${resp.status}`);
-            }
+            if (statusResp.ok) {
+                const statusData = await statusResp.json();
+                if (statusData.service_running) {
+                    connectionMode = 'backend_proxy';
 
-            const data = await resp.json();
-            const rawModels = data.models || [];
-            installedModels = rawModels.map(m => m.name);
+                    // Fetch models from backend proxy
+                    const modelsResp = await fetch('/api/models');
+                    if (modelsResp.ok) {
+                        const mData = await modelsResp.json();
+                        installedModels = mData.models || [];
+                    }
 
-            // Fetch Ollama version if available
-            let version = 'Ready';
-            try {
-                const vResp = await fetch(`${ollamaEndpoint}/api/version`);
-                if (vResp.ok) {
-                    const vData = await vResp.json();
-                    version = `v${vData.version}`;
+                    // Fetch accurate hardware specs from backend (psutil)
+                    try {
+                        const hwResp = await fetch('/api/hardware');
+                        if (hwResp.ok) {
+                            localSpecs = await hwResp.json();
+                            if (systemSpecsPill && specsSummaryText) {
+                                systemSpecsPill.style.display = 'flex';
+                                specsSummaryText.textContent = `${localSpecs.ram_total_gb} GB RAM • ${localSpecs.cpu_logical_cores} Cores • Tier ${localSpecs.hardware_tier}`;
+                            }
+                        }
+                    } catch (e) {}
+
+                    handleModelsLoaded(`Backend: ${statusData.version || 'vReady'}`);
+                    return;
+                } else if (statusData.ollama_installed === false) {
+                    setConnectionState('offline', 'OLLAMA NOT INSTALLED');
+                    showView('ollamaInstallView');
+                    headerModelTitle.innerHTML = `Ollama <span class="model-badge">Not Installed</span>`;
+                    return;
                 }
-            } catch (e) {}
-
-            setConnectionState('online', `ONLINE (${version})`);
-
-            // Check if models exist on user's machine
-            if (installedModels.length === 0) {
-                showView('noModelsView');
-                modelSelect.innerHTML = '<option value="">No local models</option>';
-                headerModelTitle.innerHTML = `No Models <span class="model-badge">Download One</span>`;
-                renderHardwareAndRecommendations();
-                return;
             }
-
-            // Populate models dropdown
-            modelSelect.innerHTML = '';
-            installedModels.forEach(m => {
-                const opt = document.createElement('option');
-                opt.value = m;
-                opt.textContent = m;
-                modelSelect.appendChild(opt);
-            });
-
-            const defaultModel = installedModels[0];
-            modelSelect.value = defaultModel;
-            headerModelTitle.innerHTML = `${defaultModel} <span class="model-badge">${badgeForModel(defaultModel)}</span>`;
-
-            showView('chatView');
-            renderSavedSessions();
-
-        } catch (err) {
-            console.warn('Could not connect to local Ollama:', err);
-            setConnectionState('warning', 'NOT DETECTED / CORS');
-            showView('ollamaServiceView');
-            headerModelTitle.innerHTML = `Local Ollama <span class="model-badge">Offline</span>`;
+        } catch (e) {
+            // Backend not running locally or running as static file, continue to direct client probing
         }
+
+        // TIER 2: Direct Client Probing (for Render / static links / standalone web)
+        // Check candidate endpoints: custom endpoint, IPv4 127.0.0.1:11434, localhost:11434
+        const candidates = [ollamaEndpoint, 'http://127.0.0.1:11434', 'http://localhost:11434'];
+        const uniqueCandidates = [...new Set(candidates.filter(Boolean))];
+
+        for (const candidate of uniqueCandidates) {
+            try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 2500);
+
+                const resp = await fetch(`${candidate}/api/tags`, {
+                    method: 'GET',
+                    headers: { 'Accept': 'application/json' },
+                    signal: controller.signal
+                });
+                clearTimeout(timeoutId);
+
+                if (resp.ok) {
+                    const data = await resp.json();
+                    ollamaEndpoint = candidate;
+                    localStorage.setItem('localmind_ollama_endpoint', candidate);
+                    connectionMode = 'direct_client';
+                    installedModels = (data.models || []).map(m => m.name);
+
+                    let version = 'Ready';
+                    try {
+                        const vController = new AbortController();
+                        const vTimeout = setTimeout(() => vController.abort(), 1500);
+                        const vResp = await fetch(`${candidate}/api/version`, { signal: vController.signal });
+                        clearTimeout(vTimeout);
+                        if (vResp.ok) {
+                            const vData = await vResp.json();
+                            version = `v${vData.version}`;
+                        }
+                    } catch (ve) {}
+
+                    handleModelsLoaded(version);
+                    return;
+                }
+            } catch (err) {
+                // Try next candidate
+            }
+        }
+
+        // TIER 3: Local daemon could not be reached
+        console.warn('Could not connect to Ollama via local backend proxy or direct connection.');
+        setConnectionState('warning', 'NOT DETECTED / CORS');
+        showView('ollamaServiceView');
+        headerModelTitle.innerHTML = `Local Ollama <span class="model-badge">Offline</span>`;
     }
 
     // =====================================================================
@@ -441,7 +507,7 @@ document.addEventListener('DOMContentLoaded', () => {
         });
     }
 
-    // Direct local download via Ollama /api/pull
+    // Local download via Backend Proxy (/api/pull) or direct Ollama daemon
     async function downloadModel(modelId, btn, progressContainer) {
         btn.classList.add('downloading');
         btn.innerHTML = `<i class="fa-solid fa-spinner fa-spin"></i> Pulling locally...`;
@@ -451,14 +517,19 @@ document.addEventListener('DOMContentLoaded', () => {
         const text = progressContainer ? progressContainer.querySelector('.progress-text') : null;
 
         try {
-            const response = await fetch(`${ollamaEndpoint}/api/pull`, {
+            const pullUrl = (connectionMode === 'backend_proxy') ? '/api/pull' : `${ollamaEndpoint}/api/pull`;
+            const pullBody = (connectionMode === 'backend_proxy')
+                ? JSON.stringify({ model: modelId })
+                : JSON.stringify({ name: modelId, stream: true });
+
+            const response = await fetch(pullUrl, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ name: modelId, stream: true }),
+                body: pullBody,
             });
 
             if (!response.ok) {
-                throw new Error(`Ollama returned HTTP ${response.status}`);
+                throw new Error(`Download service returned HTTP ${response.status}`);
             }
 
             const reader = response.body.getReader();
@@ -480,7 +551,7 @@ document.addEventListener('DOMContentLoaded', () => {
                         const status = chunk.status || '';
                         const completed = chunk.completed || 0;
                         const total = chunk.total || 0;
-                        const pct = (total > 0) ? Math.round((completed / total) * 100) : 0;
+                        const pct = chunk.percent !== undefined ? Math.round(chunk.percent) : ((total > 0) ? Math.round((completed / total) * 100) : 0);
 
                         if (fill && pct > 0) fill.style.width = `${pct}%`;
                         if (text) {
@@ -491,7 +562,7 @@ document.addEventListener('DOMContentLoaded', () => {
                             }
                         }
 
-                        if (status === 'success') {
+                        if (status === 'success' || chunk.done) {
                             if (text) text.textContent = 'Pull Complete! Loading model...';
                             if (fill) fill.style.width = '100%';
                         }
@@ -508,7 +579,7 @@ document.addEventListener('DOMContentLoaded', () => {
             console.error('Local pull error:', err);
             btn.classList.remove('downloading');
             btn.innerHTML = `<i class="fa-solid fa-rotate-left"></i> Retry`;
-            if (text) text.textContent = `Error: ${err.message}. Ensure OLLAMA_ORIGINS="*" is set.`;
+            if (text) text.textContent = `Error: ${err.message}. If on live link, ensure OLLAMA_ORIGINS="*" is set.`;
         }
     }
 
@@ -652,10 +723,10 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     // =====================================================================
-    // REAL-TIME DIRECT LOCAL CHAT (STREAMING TO CLIENT'S OLLAMA)
+    // HYBRID STREAMING CHAT (BACKEND PROXY OR DIRECT CLIENT OLLAMA)
     // =====================================================================
 
-    async function sendMessageDirectToOllama(text) {
+    async function sendMessage(text) {
         if (isGenerating) return;
         isGenerating = true;
 
@@ -685,7 +756,80 @@ document.addEventListener('DOMContentLoaded', () => {
         session.messages.push({ role: 'user', content: text });
         session.updated_at = new Date().toISOString();
         saveStoredSessions(sessions);
+        renderSavedSessions();
 
+        const contentEl = createAssistantStreamingMessage();
+        let fullResponse = '';
+
+        if (connectionMode === 'backend_proxy') {
+            try {
+                const response = await fetch('/api/chat', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({
+                        message: text,
+                        model: selectedModel,
+                        session_id: currentSessionId,
+                        stream: true
+                    }),
+                });
+
+                if (!response.ok) {
+                    throw new Error(`Backend returned HTTP ${response.status}`);
+                }
+
+                const reader = response.body.getReader();
+                const decoder = new TextDecoder('utf-8');
+                let buffer = '';
+
+                while (true) {
+                    const { done, value } = await reader.read();
+                    if (done) break;
+
+                    buffer += decoder.decode(value, { stream: true });
+                    const lines = buffer.split('\n');
+                    buffer = lines.pop();
+
+                    for (const line of lines) {
+                        const trimmed = line.trim();
+                        if (!trimmed || !trimmed.startsWith('data:')) continue;
+                        const eventData = trimmed.slice(5).trim();
+                        if (eventData === '[DONE]') break;
+
+                        try {
+                            const parsed = JSON.parse(eventData);
+                            if (parsed.type === 'token' && parsed.token) {
+                                fullResponse += parsed.token;
+                                contentEl.innerHTML = parseMarkdown(fullResponse) + '<span class="typing-cursor">▋</span>';
+                                scrollToBottom();
+                            } else if (parsed.type === 'meta' && parsed.session_id) {
+                                currentSessionId = parsed.session_id;
+                                session.id = currentSessionId;
+                            }
+                        } catch (pe) {}
+                    }
+                }
+
+                contentEl.innerHTML = parseMarkdown(fullResponse);
+                scrollToBottom();
+
+                session.messages.push({ role: 'assistant', content: fullResponse });
+                saveStoredSessions(sessions);
+                renderSavedSessions();
+
+            } catch (err) {
+                console.warn('Backend proxy chat failed, trying direct local connection:', err);
+                await streamDirectChat(text, selectedModel, session, sessions, contentEl);
+            } finally {
+                isGenerating = false;
+            }
+        } else {
+            await streamDirectChat(text, selectedModel, session, sessions, contentEl);
+            isGenerating = false;
+        }
+    }
+
+    async function streamDirectChat(text, selectedModel, session, sessions, contentEl) {
         // Build system prompt with Frontier Memories
         const memories = getStoredMemories();
         let memoryInstruction = '';
@@ -703,11 +847,10 @@ document.addEventListener('DOMContentLoaded', () => {
             ...session.messages
         ];
 
-        const contentEl = createAssistantStreamingMessage();
         let fullResponse = '';
 
         try {
-            // Direct call from browser to user's local Ollama endpoint!
+            // Direct call from browser to user's local Ollama endpoint
             const response = await fetch(`${ollamaEndpoint}/api/chat`, {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
@@ -764,12 +907,10 @@ document.addEventListener('DOMContentLoaded', () => {
                 <div style="color: #eb5757; background: rgba(235, 87, 87, 0.1); padding: 12px; border-radius: 8px; border: 1px solid rgba(235, 87, 87, 0.3);">
                     <strong><i class="fa-solid fa-triangle-exclamation"></i> Could not reach local model at ${ollamaEndpoint}</strong><br>
                     <span style="font-size: 13px; color: var(--text-secondary); margin-top: 4px; display: inline-block;">
-                        ${err.message}. If running from a live web link, ensure you have enabled <code>OLLAMA_ORIGINS="*"</code> in your local terminal.
+                        ${err.message}. If running from a live web link, ensure you have enabled <code>OLLAMA_ORIGINS="*"</code> in your local terminal, or start the local server with <code>python backend/main.py</code>.
                     </span>
                 </div>
             `;
-        } finally {
-            isGenerating = false;
         }
     }
 
@@ -787,7 +928,7 @@ document.addEventListener('DOMContentLoaded', () => {
         sendBtn.classList.remove('active');
         sendBtn.setAttribute('disabled', 'true');
 
-        sendMessageDirectToOllama(text);
+        sendMessage(text);
     }
 
     // =====================================================================
