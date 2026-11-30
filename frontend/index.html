@@ -61,6 +61,9 @@
                 <button class="footer-btn" id="exploreModelsBtn" title="Explore recommended models" style="margin-top: 6px;">
                     <i class="fa-solid fa-microchip"></i> <span>Hardware & Models</span>
                 </button>
+                <button class="footer-btn" id="endpointSettingsBtn" title="Configure local Ollama host" style="margin-top: 6px;">
+                    <i class="fa-solid fa-network-wired"></i> <span>Local Host Config</span>
+                </button>
             </div>
         </aside>
 
@@ -118,19 +121,19 @@
                 </div>
             </section>
 
-            <!-- VIEW 2: OLLAMA INSTALLED BUT SERVICE STOPPED -->
+            <!-- VIEW 2: OLLAMA INSTALLED BUT SERVICE STOPPED OR CORS BLOCKED -->
             <section class="onboarding-view" id="ollamaServiceView" style="display: none;">
                 <div class="onboarding-card">
                     <div class="card-icon info-icon">
                         <i class="fa-solid fa-power-off"></i>
                     </div>
-                    <h2>Ollama Service is Stopped</h2>
+                    <h2>Local Ollama Not Detected</h2>
                     <p class="card-desc">
-                        Ollama is installed on your computer, but the background daemon is not currently active at <code>http://localhost:11434</code>.
+                        This web app runs models directly on <strong>your own computer</strong> using your local Ollama daemon. We could not connect to <code>http://localhost:11434</code>.
                     </p>
 
                     <div class="command-box">
-                        <p class="box-label">Run this command in any terminal or launch Ollama from Windows Start menu:</p>
+                        <p class="box-label"><strong>Step 1:</strong> Start Ollama on your computer:</p>
                         <div class="code-snippet">
                             <code>ollama serve</code>
                             <button class="copy-btn" onclick="navigator.clipboard.writeText('ollama serve')">
@@ -139,9 +142,20 @@
                         </div>
                     </div>
 
+                    <div class="command-box">
+                        <p class="box-label"><strong>Step 2 (For Live Web Links):</strong> Allow web browser connections:</p>
+                        <div class="code-snippet" style="font-size: 11px; margin-bottom: 6px;">
+                            <code>[System.Environment]::SetEnvironmentVariable('OLLAMA_ORIGINS', '*', 'User')</code>
+                            <button class="copy-btn" title="Copy Windows PowerShell command" onclick="navigator.clipboard.writeText('[System.Environment]::SetEnvironmentVariable(\'OLLAMA_ORIGINS\', \'*\', \'User\')')">
+                                <i class="fa-regular fa-copy"></i>
+                            </button>
+                        </div>
+                        <span style="font-size: 11px; color: var(--text-secondary); display: block;">Run in PowerShell once, then restart Ollama. (Mac/Linux: <code>export OLLAMA_ORIGINS="*"</code>)</span>
+                    </div>
+
                     <div class="card-actions">
                         <button class="btn primary-btn" id="retryServiceBtn">
-                            <i class="fa-solid fa-bolt"></i> Retry Connection
+                            <i class="fa-solid fa-bolt"></i> Re-check Local Connection
                         </button>
                     </div>
                 </div>
@@ -247,6 +261,28 @@
 
                 <div class="memory-list" id="memoryList">
                     <!-- Populated dynamically via script.js -->
+                </div>
+            </div>
+        </div>
+    </div>
+
+    <!-- MODAL: OLLAMA LOCAL HOST SETTINGS -->
+    <div class="modal-backdrop" id="endpointModal" style="display: none;">
+        <div class="modal-box">
+            <div class="modal-header">
+                <h3><i class="fa-solid fa-network-wired" style="color: var(--accent);"></i> Local Ollama Host Endpoint</h3>
+                <button class="close-modal-btn" id="closeEndpointModalBtn">&times;</button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-desc">
+                    By default, the web client connects to your machine's <code>http://localhost:11434</code>. If you are running Ollama on another port, home server, or LAN IP, specify it below:
+                </p>
+
+                <div class="add-memory-row">
+                    <input type="text" id="endpointInput" class="memory-input" placeholder="http://localhost:11434">
+                    <button class="add-memory-btn" id="saveEndpointBtn">
+                        <i class="fa-solid fa-check"></i> Save Host
+                    </button>
                 </div>
             </div>
         </div>
