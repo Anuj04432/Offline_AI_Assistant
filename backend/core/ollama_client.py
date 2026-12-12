@@ -125,6 +125,9 @@ async def stream_chat_tokens(
                             continue
                         try:
                             chunk = json.loads(line)
+                            if chunk.get("error"):
+                                yield f"[Error from Ollama: {chunk['error']}]"
+                                return
                             msg = chunk.get("message", {})
                             content = msg.get("content", "")
                             if content:
@@ -141,6 +144,44 @@ async def stream_chat_tokens(
     yield f"[Error connecting to Ollama at {candidates}: {last_err}]"
 
 
+async def chat_once(
+    model: str,
+    messages: List[Dict[str, str]],
+    base_url: str = DEFAULT_OLLAMA_URL,
+) -> str:
+    """
+    Execute a non-streaming chat completion against Ollama with candidate URL fallback.
+    Raises RuntimeError if Ollama is unreachable or returns a non-200 response.
+    """
+    payload = {
+        "model": model,
+        "messages": messages,
+        "stream": False,
+    }
+    candidates = _get_candidate_urls(base_url)
+    last_err: Optional[Exception] = None
+
+    for url in candidates:
+        try:
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                resp = await client.post(f"{url}/api/chat", json=payload)
+                if resp.status_code != 200:
+                    raise RuntimeError(
+                        f"Ollama returned HTTP {resp.status_code}: {resp.text}"
+                    )
+                data = resp.json()
+                if data.get("error"):
+                    raise RuntimeError(f"Ollama error: {data['error']}")
+                return data.get("message", {}).get("content", "")
+        except RuntimeError:
+            raise
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    raise RuntimeError(f"Could not connect to Ollama at {candidates}: {last_err}")
+
+
 async def stream_model_pull(
     model_name: str,
     base_url: str = DEFAULT_OLLAMA_URL,
@@ -150,33 +191,56 @@ async def stream_model_pull(
     Yields: {"status": "...", "completed": ..., "total": ..., "percent": ...}
     """
     payload = {"name": model_name, "stream": True}
+    candidates = _get_candidate_urls(base_url)
+    last_err: Optional[Exception] = None
 
-    async with httpx.AsyncClient(timeout=None) as client:
-        async with client.stream("POST", f"{base_url}/api/pull", json=payload) as response:
-            if response.status_code != 200:
-                err_text = await response.aread()
-                yield {
-                    "status": "error",
-                    "error": f"Failed to pull model ({response.status_code}): {err_text.decode('utf-8', errors='ignore')}",
-                }
-                return
+    for url in candidates:
+        try:
+            async with httpx.AsyncClient(timeout=None) as client:
+                async with client.stream("POST", f"{url}/api/pull", json=payload) as response:
+                    if response.status_code != 200:
+                        err_text = await response.aread()
+                        yield {
+                            "status": "error",
+                            "error": f"Failed to pull model ({response.status_code}): {err_text.decode('utf-8', errors='ignore')}",
+                            "done": False,
+                        }
+                        return
 
-            async for line in response.aiter_lines():
-                if not line or not line.strip():
-                    continue
-                try:
-                    data = json.loads(line)
-                    status = data.get("status", "")
-                    completed = data.get("completed", 0)
-                    total = data.get("total", 0)
-                    percent = round((completed / total) * 100, 1) if total and total > 0 else 0.0
+                    async for line in response.aiter_lines():
+                        if not line or not line.strip():
+                            continue
+                        try:
+                            data = json.loads(line)
+                            if data.get("error"):
+                                yield {
+                                    "status": "error",
+                                    "error": str(data["error"]),
+                                    "done": False,
+                                }
+                                return
 
-                    yield {
-                        "status": status,
-                        "completed": completed,
-                        "total": total,
-                        "percent": percent,
-                        "done": status == "success",
-                    }
-                except json.JSONDecodeError:
-                    continue
+                            status = data.get("status", "")
+                            completed = data.get("completed", 0)
+                            total = data.get("total", 0)
+                            percent = round((completed / total) * 100, 1) if total and total > 0 else 0.0
+
+                            yield {
+                                "status": status,
+                                "completed": completed,
+                                "total": total,
+                                "percent": percent,
+                                "done": status == "success",
+                            }
+                        except json.JSONDecodeError:
+                            continue
+            return
+        except Exception as exc:
+            last_err = exc
+            continue
+
+    yield {
+        "status": "error",
+        "error": f"Could not connect to Ollama at {candidates}: {last_err}",
+        "done": False,
+    }
