@@ -240,29 +240,9 @@ body {
     background: none;
     border: none;
     color: var(--text-secondary);
-    font-size: 13px;
-    cursor: pointer;
-    opacity: 0;
-    transition: opacity 0.2s ease, color 0.2s ease;
-    padding: 2px 4px;
-}
-
-.history-item:hover .delete-session-btn {
-    opacity: 0.7;
-}
-
-.delete-session-btn:hover {
-    opacity: 1 !important;
-    color: #eb5757;
-}
-
-.delete-session-btn {
-    background: none;
-    border: none;
-    color: var(--text-secondary);
     cursor: pointer;
     padding: 2px 4px;
-    font-size: 11px;
+    font-size: 12px;
     opacity: 0;
     transition: opacity 0.2s ease, color 0.2s ease;
 }
@@ -327,6 +307,8 @@ body {
 /* Main Content */
 .main-content {
     flex-grow: 1;
+    min-width: 0;
+    overflow: hidden;
     display: flex;
     flex-direction: column;
     position: relative;
@@ -710,7 +692,7 @@ textarea:focus-visible {
     overflow-y: auto;
     display: flex;
     justify-content: center;
-    align-items: center;
+    align-items: flex-start;
     padding: 30px 20px;
 }
 
@@ -721,6 +703,7 @@ textarea:focus-visible {
     padding: 36px 32px;
     max-width: 580px;
     width: 100%;
+    margin: auto;
     text-align: center;
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.4);
 }
@@ -888,7 +871,7 @@ textarea:focus-visible {
 .hardware-hub {
     max-width: 1000px;
     width: 100%;
-    margin: 0 auto;
+    margin: auto;
     padding: 10px 0;
 }
 
