@@ -2,21 +2,35 @@
 
 import sqlite3
 import uuid
-from datetime import datetime
+from contextlib import contextmanager
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import List, Dict, Any, Optional
+from typing import List, Dict, Any, Optional, Iterator
 
 DEFAULT_DB_PATH = Path(__file__).resolve().parent.parent.parent / "localmind.db"
 
 
-def get_db_connection(db_path: Path = DEFAULT_DB_PATH) -> sqlite3.Connection:
-    """Create a thread-safe connection to the SQLite database with WAL mode."""
+def _utc_now() -> str:
+    """Return an ISO-8601 UTC timestamp."""
+    return datetime.now(timezone.utc).isoformat()
+
+
+@contextmanager
+def get_db_connection(db_path: Path = DEFAULT_DB_PATH) -> Iterator[sqlite3.Connection]:
+    """Create and deterministically close a thread-safe SQLite connection with WAL mode."""
     conn = sqlite3.connect(str(db_path), check_same_thread=False)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA journal_mode = WAL;")
     conn.execute("PRAGMA synchronous = NORMAL;")
     conn.execute("PRAGMA foreign_keys = ON;")
-    return conn
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
 
 
 def init_db(db_path: Path = DEFAULT_DB_PATH):
@@ -56,9 +70,16 @@ def init_db(db_path: Path = DEFAULT_DB_PATH):
 # CONVERSATIONS
 # =====================================================================
 
+def conversation_exists(conv_id: str, db_path: Path = DEFAULT_DB_PATH) -> bool:
+    """Return True if a conversation record exists in the database."""
+    with get_db_connection(db_path) as conn:
+        row = conn.execute("SELECT 1 FROM conversations WHERE id = ?", (conv_id,)).fetchone()
+        return row is not None
+
+
 def create_or_update_conversation(conv_id: str, title: str, model_name: Optional[str] = None, db_path: Path = DEFAULT_DB_PATH):
     """Insert or update a conversation session."""
-    now = datetime.utcnow().isoformat()
+    now = _utc_now()
     with get_db_connection(db_path) as conn:
         existing = conn.execute("SELECT id FROM conversations WHERE id = ?", (conv_id,)).fetchone()
         if existing:
@@ -91,10 +112,18 @@ def get_conversation_messages(conv_id: str, db_path: Path = DEFAULT_DB_PATH) -> 
 
 
 def save_message(conv_id: str, role: str, content: str, db_path: Path = DEFAULT_DB_PATH) -> str:
-    """Save an individual message turn to the database."""
+    """Save an individual message turn to the database, creating a parent session if missing."""
     msg_id = str(uuid.uuid4())
-    now = datetime.utcnow().isoformat()
+    now = _utc_now()
     with get_db_connection(db_path) as conn:
+        # Guard against FK failure when clients pass their own new session_id
+        parent = conn.execute("SELECT id FROM conversations WHERE id = ?", (conv_id,)).fetchone()
+        if not parent:
+            fallback_title = content.strip()[:32] + ("..." if len(content.strip()) > 32 else "")
+            conn.execute(
+                "INSERT INTO conversations (id, title, model_name, created_at, updated_at) VALUES (?, ?, ?, ?, ?)",
+                (conv_id, fallback_title or "New Chat", None, now, now)
+            )
         conn.execute(
             "INSERT INTO messages (id, conversation_id, role, content, created_at) VALUES (?, ?, ?, ?, ?)",
             (msg_id, conv_id, role, content, now)
@@ -125,7 +154,7 @@ def get_all_memories(db_path: Path = DEFAULT_DB_PATH) -> List[Dict[str, Any]]:
 def add_user_memory(fact: str, category: str = "general", db_path: Path = DEFAULT_DB_PATH) -> Dict[str, Any]:
     """Store a new long-term persistent user memory."""
     mem_id = str(uuid.uuid4())
-    now = datetime.utcnow().isoformat()
+    now = _utc_now()
     with get_db_connection(db_path) as conn:
         conn.execute(
             "INSERT INTO user_memories (id, fact, category, created_at) VALUES (?, ?, ?, ?)",
