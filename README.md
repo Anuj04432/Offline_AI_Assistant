@@ -1,190 +1,108 @@
-# 💬 Offline ChatGPT Clone (LocalMind Evolution)
+# LocalMind — Offline AI Assistant
 
-A complete **ChatGPT-like offline AI assistant** powered by **Ollama** and a clean, pure Python interface.
+A private, **ChatGPT-style AI assistant** powered by **Ollama**, a lightweight **FastAPI** backend, SQLite persistent memory, and a pure **HTML5 / CSS3 / Vanilla JS** web interface.
 
-This project runs **fully offline** using local LLMs — no external cloud API or internet connection required after setup.
-
----
-
-## 🔄 Project Evolution: LocalMind (Streamlit Upgrade)
-
-We are upgrading this project in-place to **LocalMind**, transitioning from the initial HTML/CSS/JS frontend to a pure-Python **Streamlit** architecture:
-- **Zero Frontend Hassle**: Pure Python UI with native streaming (`st.write_stream`) and responsive components.
-- **Hardware-Aware Model Recommendations**: Probes your RAM, CPU, and GPU to categorize hardware into tiers (Light/Medium/Strong) and recommend compatible models with traffic-light verdicts (Green/Yellow/Red).
-- **Safe Offline Slash Commands**: Execute administrative actions (`/models`, `/running`, `/unload`, `/system`, `/clear`, `/help`) directly in chat without invoking the LLM.
-- **Persistent SQLite Storage**: Preserves conversation history, searchable logs, and exports to Markdown and JSON.
-- **Performance & Eco Controls**: Customizable personas, generation parameters, Eco Mode, and real-time resource gauges.
-- **Optional Cloud Fallback**: Support for user-provided OpenAI-compatible keys with clear privacy disclaimers and quota alerts.
-- **Legacy Preservation**: The original FastAPI (`backend/`) and web client (`frontend/`) code is retained and will be safely archived to `legacy/` once Phase 1 is validated.
+Models run **100% locally on your own device** (CPU/GPU/RAM). Even when deployed to a live web link (such as Render), the hosted site connects directly from the visitor's browser to the visitor's own local Ollama daemon—zero server GPUs required.
 
 ---
 
-# 🚀 Features
+## Features
 
-- 🌐 Modern Streamlit & ChatGPT-style UI
-- 🧠 Fully Offline AI using Ollama
-- ⚡ Fast local response generation & live streaming
-- 🗂️ Chat history sidebar with SQLite persistence
-- ➕ New Chat & Clear Chat support
-- 🤖 Multiple model selection & hardware tier recommendations
-- 📎 File upload button (in-context PDF/TXT reading)
-- 🎤 Microphone button (offline Whisper transcription)
-- 🔄 Real-time chat rendering via `st.write_stream`
-- 📱 Responsive design
-- 🔌 Backend-ready architecture with clean separation in `core/`
-- 📳 Models used: `qwen2.5-coder`, `mistral`, `gemma`, `phi3`, `llama3`
+- **100% Local Model Execution**: Runs downloaded Ollama models (`qwen2.5-coder:7b`, `llama3.2`, `mistral`, `gemma`, `phi3`, etc.) directly on your hardware.
+- **Dual-Mode Architecture**:
+  - **Local Mode (`python backend/main.py`)**: FastAPI proxies to `127.0.0.1:11434` with zero CORS setup, `psutil` hardware inspection, and SQLite (`localmind.db`) chat/memory persistence.
+  - **Live Web / Render Mode**: Automatically detects remote hosting, skips server-side checks, and probes the visitor's local Ollama daemon directly with browser-local session and memory storage.
+- **Hardware-Aware Model Recommender**: Inspects RAM & CPU cores and classifies curated models into **Optimal (Green)**, **Compatible (Yellow)**, or **High RAM Demand (Red)** with live download progress bars.
+- **Two-Tier Persistent Memory**: Multi-turn session context plus cross-session long-term user memories managed in the **Memory Manager** modal.
+- **Document Attachments**: Attach `.txt` or `.pdf` files directly in chat to summarize and analyze documents with real-time token streaming.
 
 ---
 
-# 📁 Target Project Structure
+## Project Structure
 
-```bash
+```text
 offline_Ai_chatbot/
-├── app.py                 # Streamlit entry point
-├── pages/                 # Multi-page UI (Chat, Hardware & Models, Settings)
-├── core/                  # Pure Python logic (Ollama client, system info, recommender, db)
-├── tests/                 # Automated test suite (pytest)
-├── docs/                  # Architecture, plan, database schema, commands, progress
-│   ├── PLAN.md
-│   ├── AUDIT.md
-│   ├── ARCHITECTURE.md
-│   ├── DATABASE.md
-│   ├── COMMANDS.md
-│   ├── PROGRESS.md
-│   └── phases/
-├── legacy/                # Archived original backend/ and frontend/ (post-Phase 1)
-├── backend/               # Current FastAPI backend (preserved during migration)
-├── frontend/              # Current HTML/JS frontend (preserved during migration)
-├── pyproject.toml
-├── requirements.txt
-└── README.md
+├── backend/
+│   ├── main.py                # FastAPI server, SSE chat, document extraction, static mount
+│   ├── requirements.txt       # Minimal backend dependencies
+│   └── core/
+│       ├── db.py              # SQLite persistence (conversations, messages, memories)
+│       ├── ollama_client.py   # IPv4-first Ollama client with streaming & pull helpers
+│       ├── recommender.py     # Hardware-tier model recommendation engine
+│       └── system_info.py     # RAM, CPU, and GPU diagnostics
+├── frontend/
+│   ├── index.html             # Responsive single-page UI & modals
+│   ├── style.css              # Dark theme layout & onboarding cards
+│   └── script.js              # Dual-tier probing, SSE/NDJSON streaming, Markdown/HLJS
+├── tests/
+│   └── test_backend.py        # Pytest suite for core modules and API endpoints
+├── render.yaml                # One-click Render Free Tier Blueprint
+├── pyproject.toml             # Python >=3.11 package metadata
+├── .python-version            # Local Python version (3.11)
+└── requirements.txt           # Root dependencies for Render & testing
 ```
 
 ---
 
-# 🧠 Tech Stack
+## Local Setup & Running
 
-## Frontend (Upgraded)
-- Streamlit (Pure Python UI)
-
-## Legacy Frontend (Preserved)
-- HTML5, CSS3, JavaScript
-
-## Core Logic & Backend
-- Python 3.12+ (FastAPI / HTTPX client / SQLite / psutil)
-
-## AI Runtime
-- Ollama (Local LLM Daemon)
-
----
-
-# 🛠️ Installation
-
-## 1️⃣ Clone Repository
-
-```bash
-git clone https://github.com/Anuj04432/Offline_AI_Assistant.git
-cd Offline_AI_Assistant
-```
-
----
-
-# 📥 Install Ollama
-
-Download and install Ollama from:
-
-👉 https://ollama.com
-
-Verify installation:
-
-```bash
-ollama --version
-```
-
----
-
-# 🤖 Download a Model
-
-Example:
+### 1. Install Ollama
+Download and install Ollama from [https://ollama.com](https://ollama.com), then pull at least one model:
 
 ```bash
 ollama pull qwen2.5-coder:7b
-# or lighter models:
-ollama pull qwen2.5:1.5b
-ollama pull mistral:7b
+# or a lighter model:
+ollama pull llama3.2:3b
 ```
 
----
-
-# ⚙️ Environment Setup
-
-### Create Virtual Environment
+### 2. Install Python Dependencies
+Requires **Python 3.11+**:
 
 ```bash
 python -m venv .venv
-```
-
-### Activate Virtual Environment
-
-**Windows:**
-```bash
+# Windows:
 .venv\Scripts\activate
-```
-
-**macOS / Linux:**
-```bash
+# macOS / Linux:
 source .venv/bin/activate
-```
 
-### Install Dependencies
-
-```bash
 pip install -r requirements.txt
 ```
 
----
+### 3. Run LocalMind Locally
 
-# ▶️ Running the Application
-
-### Option A: Running LocalMind (Streamlit - Recommended)
 ```bash
-streamlit run app.py
+python backend/main.py
 ```
 
-### Option B: Running Legacy FastAPI Backend
+Open **[http://localhost:8000](http://localhost:8000)** in your browser.
+
+---
+
+## Live Web Deployment (Render Free Tier)
+
+1. Push this repository to GitHub and deploy via **`render.yaml`** on Render (Python Free Tier).
+2. Because each visitor's models run on **their own laptop** (`http://127.0.0.1:11434`), visitors using the live HTTPS URL should allow browser access to their local Ollama daemon once:
+   - **Windows (PowerShell)**:
+     ```powershell
+     [System.Environment]::SetEnvironmentVariable('OLLAMA_ORIGINS', '*', 'User')
+     ```
+     Then **quit Ollama from the Windows system tray** and reopen it.
+   - **macOS / Linux**:
+     ```bash
+     export OLLAMA_ORIGINS="*"
+     ollama serve
+     ```
+
+---
+
+## Running Tests
+
 ```bash
-uvicorn backend.main:app --reload --port 8000
+pytest tests/test_backend.py -v
 ```
-Open `frontend/index.html` in your browser.
 
 ---
 
-# 🛡️ Privacy
+## License
 
-This project is completely offline.
-
-- No cloud API required
-- No data collection or tracking
-- No internet dependency for local models
-- Full local execution
-
-Your chats never leave your device.
-
----
-
-# 🤝 Contributing
-
-Pull requests are welcome. For major changes, open an issue first to discuss improvements.
-
----
-
-# 📜 License
-
-This project is licensed under the MIT License.
-
----
-
-# 👨‍💻 Author
-
-### Anuj Wagmore
-GitHub: https://github.com/Anuj04432
+MIT License — Author: Anuj Wagmore ([GitHub](https://github.com/Anuj04432))
