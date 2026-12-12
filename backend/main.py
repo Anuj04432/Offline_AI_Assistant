@@ -8,10 +8,9 @@ from pathlib import Path
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse, JSONResponse
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
-import httpx
 
 try:
     import PyPDF2
@@ -31,10 +30,11 @@ from core.ollama_client import (
     get_installed_models,
     stream_chat_tokens,
     stream_model_pull,
-    DEFAULT_OLLAMA_URL,
+    chat_once,
 )
 from core.db import (
     init_db,
+    conversation_exists,
     create_or_update_conversation,
     get_all_conversations,
     get_conversation_messages,
@@ -225,18 +225,12 @@ async def chat_endpoint(request: ChatRequest):
         raise HTTPException(status_code=400, detail="Message cannot be empty")
 
     model = request.model or DEFAULT_MODEL
-    session_id = request.session_id
+    session_id = (request.session_id or "").strip() or str(uuid.uuid4())
 
-    # Create new session if none provided
-    is_new_session = False
-    if not session_id:
-        session_id = str(uuid.uuid4())
-        is_new_session = True
-
-    # Generate a clean title for the conversation from the first message
-    if is_new_session:
+    # Ensure conversation row exists before saving messages (client may pass a new ID)
+    if not conversation_exists(session_id):
         clean_title = request.message.strip()[:32] + ("..." if len(request.message.strip()) > 32 else "")
-        create_or_update_conversation(session_id, clean_title, model)
+        create_or_update_conversation(session_id, clean_title or "New Chat", model)
 
     # Save user message to SQLite database
     save_message(session_id, "user", request.message.strip())
@@ -261,15 +255,12 @@ async def chat_endpoint(request: ChatRequest):
 
     # Non-streaming fallback
     if request.stream is False:
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            resp = await client.post(
-                f"{DEFAULT_OLLAMA_URL}/api/chat",
-                json={"model": model, "messages": history_payload, "stream": False},
-            )
-            data = resp.json()
-            reply = data.get("message", {}).get("content", "")
-            save_message(session_id, "assistant", reply)
-            return {"response": reply, "session_id": session_id}
+        try:
+            reply = await chat_once(model, history_payload)
+        except RuntimeError as exc:
+            raise HTTPException(status_code=502, detail=str(exc))
+        save_message(session_id, "assistant", reply)
+        return {"response": reply, "session_id": session_id}
 
     # Streaming token generator (SSE format)
     async def sse_stream():
@@ -281,17 +272,59 @@ async def chat_endpoint(request: ChatRequest):
             full_reply.append(token)
             yield f"data: {json.dumps({'type': 'token', 'token': token})}\n\n"
 
-        # Record assistant reply in SQLite database
+        # Record assistant reply only if non-empty and not an Ollama transport error
         assistant_text = "".join(full_reply)
-        save_message(session_id, "assistant", assistant_text)
+        if assistant_text.strip() and not (
+            assistant_text.startswith("[Error from Ollama")
+            or assistant_text.startswith("[Error connecting to Ollama")
+        ):
+            save_message(session_id, "assistant", assistant_text)
         yield "data: [DONE]\n\n"
 
     return StreamingResponse(sse_stream(), media_type="text/event-stream")
 
 
 # =====================================================================
-# DOCUMENT ATTACHMENT
+# DOCUMENT ATTACHMENT & EXTRACTION
 # =====================================================================
+
+def _extract_document_text(filename: Optional[str], content: bytes) -> str:
+    """Validate extension and extract up to 8,000 characters from PDF or TXT bytes."""
+    safe_name = (filename or "").lower()
+    if not safe_name.endswith((".pdf", ".txt")):
+        raise HTTPException(status_code=400, detail="Only PDF and TXT files are supported")
+
+    extracted_text = ""
+    if safe_name.endswith(".pdf"):
+        if PyPDF2 is None:
+            raise HTTPException(
+                status_code=500,
+                detail="PyPDF2 is not installed on the server. Run 'pip install PyPDF2' to process PDFs.",
+            )
+        try:
+            pdf_reader = PyPDF2.PdfReader(io.BytesIO(content))
+            for page in pdf_reader.pages:
+                text = page.extract_text()
+                if text:
+                    extracted_text += text + "\n"
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=f"Failed to extract PDF text: {exc}")
+    else:
+        extracted_text = content.decode("utf-8", errors="ignore")
+
+    if not extracted_text.strip():
+        raise HTTPException(status_code=400, detail="File is empty or contains no readable text")
+
+    return extracted_text[:8000]
+
+
+@app.post("/api/extract-text")
+async def extract_text_endpoint(file: UploadFile = File(...)):
+    """Stateless PDF/TXT text extraction for client-side or hosted Render document prompts."""
+    content = await file.read()
+    extracted_text = _extract_document_text(file.filename, content)
+    return {"filename": file.filename or "document", "text": extracted_text}
+
 
 @app.post("/upload")
 async def upload_file(
@@ -299,56 +332,34 @@ async def upload_file(
     session_id: Optional[str] = Form(None),
     model: Optional[str] = Form(DEFAULT_MODEL),
 ):
-    """Extract text from uploaded PDF/TXT and send to model."""
-    if not file.filename.lower().endswith((".pdf", ".txt")):
-        raise HTTPException(status_code=400, detail="Only PDF and TXT files are supported")
-
+    """Extract text from uploaded PDF/TXT and summarize via the local model."""
     content = await file.read()
-    extracted_text = ""
-
-    if file.filename.lower().endswith(".pdf"):
-        if PyPDF2 is None:
-            raise HTTPException(status_code=500, detail="PyPDF2 is not installed on the server. Run 'pip install PyPDF2' to process PDFs.")
-        try:
-            pdf_reader = PyPDF2.PdfReader(io.BytesIO(content))
-            for page in pdf_reader.pages:
-                text = page.extract_text()
-                if text:
-                    extracted_text += text + "\n"
-        except Exception as e:
-            raise HTTPException(status_code=500, detail=f"Failed to extract PDF text: {str(e)}")
-    else:
-        extracted_text = content.decode("utf-8", errors="ignore")
-
-    if not extracted_text.strip():
-        raise HTTPException(status_code=400, detail="File is empty or contains no readable text")
-
-    extracted_text = extracted_text[:8000]
+    extracted_text = _extract_document_text(file.filename, content)
+    display_name = file.filename or "document"
+    selected_model = model or DEFAULT_MODEL
 
     system_instruction = (
-        f"The user attached document '{file.filename}'. Summarize it briefly and ask how to assist with it.\n\n"
+        f"The user attached document '{display_name}'. Summarize it briefly and ask how to assist with it.\n\n"
         f"--- Document Content ---\n{extracted_text}"
     )
 
-    if not session_id:
-        session_id = str(uuid.uuid4())
-        create_or_update_conversation(session_id, f"Doc: {file.filename[:20]}", model)
+    resolved_session_id = (session_id or "").strip() or str(uuid.uuid4())
+    if not conversation_exists(resolved_session_id):
+        create_or_update_conversation(resolved_session_id, f"Doc: {display_name[:20]}", selected_model)
 
-    save_message(session_id, "user", f"[Attached document: {file.filename}]")
+    save_message(resolved_session_id, "user", f"[Attached document: {display_name}]")
 
-    async with httpx.AsyncClient(timeout=120.0) as client:
-        resp = await client.post(
-            f"{DEFAULT_OLLAMA_URL}/api/chat",
-            json={
-                "model": model or DEFAULT_MODEL,
-                "messages": [{"role": "system", "content": system_instruction}],
-                "stream": False,
-            },
+    try:
+        reply = await chat_once(
+            selected_model,
+            [{"role": "system", "content": system_instruction}],
         )
-        data = resp.json()
-        reply = data.get("message", {}).get("content", "Document processed.")
-        save_message(session_id, "assistant", reply)
-        return {"response": reply, "session_id": session_id}
+    except RuntimeError as exc:
+        raise HTTPException(status_code=502, detail=str(exc))
+
+    reply_text = reply or "Document processed."
+    save_message(resolved_session_id, "assistant", reply_text)
+    return {"response": reply_text, "session_id": resolved_session_id}
 
 
 # =====================================================================
@@ -373,4 +384,4 @@ if frontend_dir.exists() and frontend_dir.is_dir():
 if __name__ == "__main__":
     import uvicorn
     port = int(os.environ.get("PORT", 8000))
-    uvicorn.run("main:app", host="0.0.0.0", port=port)
+    uvicorn.run(app, host="0.0.0.0", port=port)
