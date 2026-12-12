@@ -1,28 +1,15 @@
 [project]
 name = "offline-ai-chatbot"
-version = "0.1.0"
-description = "Add your description here"
+version = "0.2.0"
+description = "LocalMind — Offline AI Chatbot powered by FastAPI, SQLite, and local Ollama models"
 readme = "README.md"
-requires-python = ">=3.14"
+requires-python = ">=3.11"
 dependencies = [
-    "annotated-doc==0.0.4",
-    "annotated-types==0.7.0",
-    "anyio==4.14.1",
-    "certifi==2026.6.17",
-    "click==8.4.2",
-    "colorama==0.4.6",
-    "fastapi==0.139.0",
-    "h11==0.16.0",
-    "httpcore==1.0.9",
-    "httpx==0.28.1",
-    "idna==3.18",
-    "pip==26.1.2",
-    "pydantic==2.13.4",
-    "pydantic-core==2.46.4",
-    "pypdf2==3.0.1",
-    "python-multipart==0.0.32",
-    "starlette==1.3.1",
-    "typing-extensions==4.16.0",
-    "typing-inspection==0.4.2",
-    "uvicorn==0.51.0",
+    "fastapi>=0.110.0",
+    "httpx>=0.27.0",
+    "psutil>=5.9.8",
+    "pydantic>=2.7.0",
+    "pypdf2>=3.0.1",
+    "python-multipart>=0.0.9",
+    "uvicorn>=0.28.0",
 ]
