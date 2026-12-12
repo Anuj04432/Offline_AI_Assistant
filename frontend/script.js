@@ -1,23 +1,20 @@
 document.addEventListener('DOMContentLoaded', () => {
-    // Configure marked to use highlight.js
-    if (typeof marked !== 'undefined' && typeof hljs !== 'undefined') {
-        marked.setOptions({
-            highlight: function(code, lang) {
-                const language = hljs.getLanguage(lang) ? lang : 'plaintext';
-                return hljs.highlight(code, { language }).value;
-            },
-            breaks: true
-        });
+    // Configure marked (highlight.js is applied safely post-render in highlightCodeBlocks)
+    if (typeof marked !== 'undefined') {
+        marked.setOptions({ breaks: true });
     }
 
     // Default local Ollama endpoint on visitor's machine (prefer IPv4 127.0.0.1 on Windows)
     const DEFAULT_OLLAMA_ENDPOINT = 'http://127.0.0.1:11434';
     let ollamaEndpoint = localStorage.getItem('localmind_ollama_endpoint') || DEFAULT_OLLAMA_ENDPOINT;
-    let connectionMode = 'backend_proxy'; // 'backend_proxy' (FastAPI host) or 'direct_client' (Render / standalone)
+    let connectionMode = 'direct_client'; // 'backend_proxy' (FastAPI host) or 'direct_client' (Render / standalone)
+    let backendDefaultModel = null;
 
     // DOM Elements
     const messageInput = document.getElementById('messageInput');
     const sendBtn = document.getElementById('sendBtn');
+    const fileUploadBtn = document.getElementById('fileUploadBtn');
+    const hiddenFileInput = document.getElementById('hiddenFileInput');
     const chatContainer = document.getElementById('chatContainer');
     const welcomeScreen = document.getElementById('welcomeScreen');
     const messagesWrapper = document.getElementById('messagesWrapper');
@@ -158,8 +155,30 @@ document.addEventListener('DOMContentLoaded', () => {
     // LOCAL DEVICE OLLAMA PROBING (CLIENT-SIDE)
     // =====================================================================
 
+    function escapeHtml(text) {
+        if (text === null || text === undefined) return '';
+        return String(text)
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+    }
+
+    function highlightCodeBlocks(container) {
+        if (typeof hljs === 'undefined' || !container) return;
+        container.querySelectorAll('pre code').forEach((block) => {
+            block.removeAttribute('data-highlighted');
+            hljs.highlightElement(block);
+        });
+    }
+
     function handleModelsLoaded(version) {
         setConnectionState('online', `ONLINE (${version || 'Ready'})`);
+
+        if (backToChatBtn) {
+            backToChatBtn.style.display = installedModels.length > 0 ? 'inline-flex' : 'none';
+        }
 
         if (installedModels.length === 0) {
             showView('noModelsView');
@@ -178,9 +197,17 @@ document.addEventListener('DOMContentLoaded', () => {
             modelSelect.appendChild(opt);
         });
 
-        const defaultModel = installedModels[0];
-        modelSelect.value = defaultModel;
-        headerModelTitle.innerHTML = `${defaultModel} <span class="model-badge">${badgeForModel(defaultModel)}</span>`;
+        const savedModel = localStorage.getItem('localmind_selected_model');
+        let selectedModel = installedModels[0];
+        if (savedModel && installedModels.includes(savedModel)) {
+            selectedModel = savedModel;
+        } else if (backendDefaultModel && installedModels.includes(backendDefaultModel)) {
+            selectedModel = backendDefaultModel;
+        }
+
+        modelSelect.value = selectedModel;
+        localStorage.setItem('localmind_selected_model', selectedModel);
+        headerModelTitle.innerHTML = `${escapeHtml(selectedModel)} <span class="model-badge">${badgeForModel(selectedModel)}</span>`;
 
         showView('chatView');
         renderSavedSessions();
@@ -190,54 +217,61 @@ document.addEventListener('DOMContentLoaded', () => {
         setConnectionState('warning', 'PROBING LOCAL...');
         detectClientHardware();
 
-        // TIER 1: Try Backend API (/api/status & /api/models)
-        // When running LocalMind locally via `python backend/main.py`, the backend runs on port 8000
-        // and proxies to Ollama without any browser CORS or IPv6 issues.
-        try {
-            const statusResp = await fetch('/api/status', {
-                method: 'GET',
-                headers: { 'Accept': 'application/json' }
-            });
+        const isLocalOrigin = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
 
-            if (statusResp.ok) {
-                const statusData = await statusResp.json();
-                if (statusData.service_running) {
-                    connectionMode = 'backend_proxy';
+        // TIER 1: Try local Backend API ONLY when served from a local origin.
+        // On hosted URLs (e.g. Render), /api/status inspects the cloud container, NOT the visitor's laptop!
+        if (isLocalOrigin) {
+            try {
+                const controller = new AbortController();
+                const timeoutId = setTimeout(() => controller.abort(), 3000);
+                const statusResp = await fetch('/api/status', {
+                    method: 'GET',
+                    headers: { 'Accept': 'application/json' },
+                    signal: controller.signal
+                });
+                clearTimeout(timeoutId);
 
-                    // Fetch models from backend proxy
-                    const modelsResp = await fetch('/api/models');
-                    if (modelsResp.ok) {
-                        const mData = await modelsResp.json();
-                        installedModels = mData.models || [];
-                    }
+                if (statusResp.ok) {
+                    const statusData = await statusResp.json();
+                    if (statusData.service_running) {
+                        connectionMode = 'backend_proxy';
 
-                    // Fetch accurate hardware specs from backend (psutil)
-                    try {
-                        const hwResp = await fetch('/api/hardware');
-                        if (hwResp.ok) {
-                            localSpecs = await hwResp.json();
-                            if (systemSpecsPill && specsSummaryText) {
-                                systemSpecsPill.style.display = 'flex';
-                                specsSummaryText.textContent = `${localSpecs.ram_total_gb} GB RAM • ${localSpecs.cpu_logical_cores} Cores • Tier ${localSpecs.hardware_tier}`;
-                            }
+                        // Fetch models from backend proxy
+                        const modelsResp = await fetch('/api/models');
+                        if (modelsResp.ok) {
+                            const mData = await modelsResp.json();
+                            installedModels = mData.models || [];
+                            backendDefaultModel = mData.default_model || null;
                         }
-                    } catch (e) {}
 
-                    handleModelsLoaded(`Backend: ${statusData.version || 'vReady'}`);
-                    return;
-                } else if (statusData.ollama_installed === false) {
-                    setConnectionState('offline', 'OLLAMA NOT INSTALLED');
-                    showView('ollamaInstallView');
-                    headerModelTitle.innerHTML = `Ollama <span class="model-badge">Not Installed</span>`;
-                    return;
+                        // Fetch accurate hardware specs from backend (psutil)
+                        try {
+                            const hwResp = await fetch('/api/hardware');
+                            if (hwResp.ok) {
+                                localSpecs = await hwResp.json();
+                                if (systemSpecsPill && specsSummaryText) {
+                                    systemSpecsPill.style.display = 'flex';
+                                    specsSummaryText.textContent = `${localSpecs.ram_total_gb} GB RAM • ${localSpecs.cpu_logical_cores} Cores • Tier ${localSpecs.hardware_tier}`;
+                                }
+                            }
+                        } catch (e) {}
+
+                        handleModelsLoaded(`Backend: ${statusData.version || 'vReady'}`);
+                        return;
+                    } else if (statusData.ollama_installed === false) {
+                        setConnectionState('offline', 'OLLAMA NOT INSTALLED');
+                        showView('ollamaInstallView');
+                        headerModelTitle.innerHTML = `Ollama <span class="model-badge">Not Installed</span>`;
+                        return;
+                    }
                 }
+            } catch (e) {
+                // Backend not reachable locally, fall back to direct client probing
             }
-        } catch (e) {
-            // Backend not running locally or running as static file, continue to direct client probing
         }
 
-        // TIER 2: Direct Client Probing (for Render / static links / standalone web)
-        // Check candidate endpoints: custom endpoint, IPv4 127.0.0.1:11434, localhost:11434
+        // TIER 2: Direct Client Probing (for Render / live web links / standalone browser mode)
         const candidates = [ollamaEndpoint, 'http://127.0.0.1:11434', 'http://localhost:11434'];
         const uniqueCandidates = [...new Set(candidates.filter(Boolean))];
 
@@ -258,6 +292,7 @@ document.addEventListener('DOMContentLoaded', () => {
                     ollamaEndpoint = candidate;
                     localStorage.setItem('localmind_ollama_endpoint', candidate);
                     connectionMode = 'direct_client';
+                    backendDefaultModel = null;
                     installedModels = (data.models || []).map(m => m.name);
 
                     let version = 'Ready';
@@ -280,7 +315,7 @@ document.addEventListener('DOMContentLoaded', () => {
             }
         }
 
-        // TIER 3: Local daemon could not be reached
+        // TIER 3: Local daemon could not be reached directly
         console.warn('Could not connect to Ollama via local backend proxy or direct connection.');
         setConnectionState('warning', 'NOT DETECTED / CORS');
         showView('ollamaServiceView');
@@ -378,6 +413,10 @@ document.addEventListener('DOMContentLoaded', () => {
         const specsGrid = document.getElementById('specsGrid');
         const summaryText = document.getElementById('hardwareSummaryText');
 
+        if (backToChatBtn) {
+            backToChatBtn.style.display = installedModels.length > 0 ? 'inline-flex' : 'none';
+        }
+
         const userRam = localSpecs ? localSpecs.ram_total_gb : 8.0;
         const userCores = localSpecs ? localSpecs.cpu_physical_cores : 4;
         const userTier = localSpecs ? localSpecs.hardware_tier : 'MEDIUM';
@@ -393,11 +432,11 @@ document.addEventListener('DOMContentLoaded', () => {
                     <span class="spec-label">CPU Cores</span>
                 </div>
                 <div class="spec-card">
-                    <span class="spec-val">${userTier}</span>
+                    <span class="spec-val">${escapeHtml(userTier)}</span>
                     <span class="spec-label">Hardware Tier</span>
                 </div>
                 <div class="spec-card">
-                    <span class="spec-val" style="font-size: 13px; word-break: break-all;">${ollamaEndpoint}</span>
+                    <span class="spec-val" style="font-size: 13px; word-break: break-all;">${escapeHtml(ollamaEndpoint)}</span>
                     <span class="spec-label">Ollama Host Target</span>
                 </div>
             `;
@@ -450,7 +489,11 @@ document.addEventListener('DOMContentLoaded', () => {
             const card = document.createElement('div');
             card.className = 'model-card';
 
-            const isAlreadyInstalled = installedModels.some(m => m.startsWith(model.id) || model.id.startsWith(m));
+            const isAlreadyInstalled = installedModels.some(m =>
+                m === model.id ||
+                m.startsWith(model.id + '-') ||
+                m === `${model.id}:latest`
+            );
 
             card.innerHTML = `
                 <div class="model-card-top">
@@ -535,6 +578,36 @@ document.addEventListener('DOMContentLoaded', () => {
             const reader = response.body.getReader();
             const decoder = new TextDecoder('utf-8');
             let buffer = '';
+            let pullError = null;
+
+            const processPullLine = (rawLine) => {
+                if (!rawLine.trim()) return;
+                try {
+                    const chunk = JSON.parse(rawLine);
+                    if (chunk.error || chunk.status === 'error') {
+                        pullError = chunk.error || 'Model download failed';
+                        return;
+                    }
+                    const status = chunk.status || '';
+                    const completed = chunk.completed || 0;
+                    const total = chunk.total || 0;
+                    const pct = chunk.percent !== undefined ? Math.round(chunk.percent) : ((total > 0) ? Math.round((completed / total) * 100) : 0);
+
+                    if (fill && pct > 0) fill.style.width = `${pct}%`;
+                    if (text) {
+                        if (total > 0) {
+                            text.textContent = `${status} ${pct}% (${formatBytes(completed)} / ${formatBytes(total)})`;
+                        } else {
+                            text.textContent = status;
+                        }
+                    }
+
+                    if (status === 'success' || chunk.done) {
+                        if (text) text.textContent = 'Pull Complete! Loading model...';
+                        if (fill) fill.style.width = '100%';
+                    }
+                } catch (e) {}
+            };
 
             while (true) {
                 const { done, value } = await reader.read();
@@ -545,29 +618,17 @@ document.addEventListener('DOMContentLoaded', () => {
                 buffer = lines.pop();
 
                 for (const line of lines) {
-                    if (!line.trim()) continue;
-                    try {
-                        const chunk = JSON.parse(line);
-                        const status = chunk.status || '';
-                        const completed = chunk.completed || 0;
-                        const total = chunk.total || 0;
-                        const pct = chunk.percent !== undefined ? Math.round(chunk.percent) : ((total > 0) ? Math.round((completed / total) * 100) : 0);
-
-                        if (fill && pct > 0) fill.style.width = `${pct}%`;
-                        if (text) {
-                            if (total > 0) {
-                                text.textContent = `${status} ${pct}% (${formatBytes(completed)} / ${formatBytes(total)})`;
-                            } else {
-                                text.textContent = status;
-                            }
-                        }
-
-                        if (status === 'success' || chunk.done) {
-                            if (text) text.textContent = 'Pull Complete! Loading model...';
-                            if (fill) fill.style.width = '100%';
-                        }
-                    } catch (e) {}
+                    processPullLine(line);
+                    if (pullError) break;
                 }
+                if (pullError) break;
+            }
+            if (!pullError && buffer.trim()) {
+                processPullLine(buffer);
+            }
+
+            if (pullError) {
+                throw new Error(pullError);
             }
 
             btn.innerHTML = `<i class="fa-solid fa-circle-check"></i> Downloaded!`;
@@ -611,8 +672,41 @@ document.addEventListener('DOMContentLoaded', () => {
         localStorage.setItem('localmind_memories', JSON.stringify(memories));
     }
 
-    function renderSavedSessions() {
-        const sessions = getStoredSessions();
+    async function fetchActiveMemories() {
+        if (connectionMode === 'backend_proxy') {
+            try {
+                const resp = await fetch('/api/memories');
+                if (resp.ok) {
+                    const data = await resp.json();
+                    return data.memories || [];
+                }
+            } catch (e) {}
+        }
+        return getStoredMemories();
+    }
+
+    async function renderSavedSessions() {
+        let sessions = [];
+        if (connectionMode === 'backend_proxy') {
+            try {
+                const resp = await fetch('/api/sessions');
+                if (resp.ok) {
+                    const data = await resp.json();
+                    sessions = (data.sessions || []).map(s => ({
+                        id: s.session_id,
+                        title: s.title,
+                        model: s.model
+                    }));
+                } else {
+                    sessions = getStoredSessions();
+                }
+            } catch (e) {
+                sessions = getStoredSessions();
+            }
+        } else {
+            sessions = getStoredSessions();
+        }
+
         historyList.innerHTML = '';
 
         if (sessions.length > 0) {
@@ -622,8 +716,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 if (session.id === currentSessionId) li.classList.add('active');
                 li.innerHTML = `
                     <i class="fa-regular fa-message"></i>
-                    <span>${session.title}</span>
-                    <button class="delete-session-btn" title="Delete chat" data-id="${session.id}">
+                    <span>${escapeHtml(session.title)}</span>
+                    <button class="delete-session-btn" title="Delete chat" data-id="${escapeHtml(session.id)}">
                         <i class="fa-solid fa-xmark"></i>
                     </button>
                 `;
@@ -646,10 +740,25 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function loadSession(sessionId) {
-        const sessions = getStoredSessions();
-        const found = sessions.find(s => s.id === sessionId);
-        if (!found) return;
+    async function loadSession(sessionId) {
+        let messages = null;
+
+        if (connectionMode === 'backend_proxy') {
+            try {
+                const resp = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`);
+                if (resp.ok) {
+                    const data = await resp.json();
+                    messages = data.history || [];
+                }
+            } catch (e) {}
+        }
+
+        if (!messages) {
+            const sessions = getStoredSessions();
+            const found = sessions.find(s => s.id === sessionId);
+            if (!found) return;
+            messages = found.messages || [];
+        }
 
         currentSessionId = sessionId;
         showView('chatView');
@@ -658,18 +767,24 @@ document.addEventListener('DOMContentLoaded', () => {
         messagesWrapper.style.display = 'flex';
         messagesWrapper.innerHTML = '';
 
-        found.messages.forEach(msg => {
+        messages.forEach(msg => {
             if (msg.role !== 'system') {
                 addMessageToUI(msg.role === 'assistant' ? parseMarkdown(msg.content) : msg.content, msg.role);
             }
         });
 
         scrollToBottom();
-        renderSavedSessions();
+        await renderSavedSessions();
         if (window.innerWidth <= 768) sidebar.classList.remove('open');
     }
 
-    function deleteSession(sessionId) {
+    async function deleteSession(sessionId) {
+        if (connectionMode === 'backend_proxy') {
+            try {
+                await fetch(`/api/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' });
+            } catch (e) {}
+        }
+
         let sessions = getStoredSessions();
         sessions = sessions.filter(s => s.id !== sessionId);
         saveStoredSessions(sessions);
@@ -680,14 +795,21 @@ document.addEventListener('DOMContentLoaded', () => {
             messagesWrapper.style.display = 'none';
             messagesWrapper.innerHTML = '';
         }
-        renderSavedSessions();
+        await renderSavedSessions();
     }
 
     function parseMarkdown(text) {
-        if (typeof marked !== 'undefined') {
-            return marked.parse(text);
+        if (typeof marked === 'undefined') {
+            return escapeHtml(text).replace(/\n/g, '<br>');
         }
-        return text;
+        const renderer = new marked.Renderer();
+        renderer.html = (tokenOrHtml) => {
+            const raw = typeof tokenOrHtml === 'string'
+                ? tokenOrHtml
+                : (tokenOrHtml && (tokenOrHtml.raw || tokenOrHtml.text)) || '';
+            return escapeHtml(raw);
+        };
+        return marked.parse(text, { renderer });
     }
 
     function addMessageToUI(content, sender) {
@@ -695,15 +817,21 @@ document.addEventListener('DOMContentLoaded', () => {
         messageDiv.className = `message ${sender}`;
         const isAssistant = sender === 'assistant';
         const avatarLabel = isAssistant ? 'AI' : 'U';
+        const renderedContent = isAssistant
+            ? content
+            : escapeHtml(content).replace(/\n/g, '<br>');
 
         messageDiv.innerHTML = `
             <div class="message-inner">
-                <div class="avatar">${avatarLabel}</div>
-                <div class="message-content">${content}</div>
+                <div class="message-avatar">${avatarLabel}</div>
+                <div class="message-content">${renderedContent}</div>
             </div>
         `;
 
         messagesWrapper.appendChild(messageDiv);
+        if (isAssistant) {
+            highlightCodeBlocks(messageDiv);
+        }
         scrollToBottom();
         return messageDiv;
     }
@@ -713,7 +841,7 @@ document.addEventListener('DOMContentLoaded', () => {
         messageDiv.className = 'message assistant';
         messageDiv.innerHTML = `
             <div class="message-inner">
-                <div class="avatar">AI</div>
+                <div class="message-avatar">AI</div>
                 <div class="message-content"><span class="typing-cursor">▋</span></div>
             </div>
         `;
@@ -726,7 +854,7 @@ document.addEventListener('DOMContentLoaded', () => {
     // HYBRID STREAMING CHAT (BACKEND PROXY OR DIRECT CLIENT OLLAMA)
     // =====================================================================
 
-    async function sendMessage(text) {
+    async function sendMessage(text, displayTitle = null) {
         if (isGenerating) return;
         isGenerating = true;
 
@@ -737,14 +865,15 @@ document.addEventListener('DOMContentLoaded', () => {
             return;
         }
 
-        // Initialize session if new
+        // Initialize session cache locally (and sync session ID with backend if local server mode)
         let sessions = getStoredSessions();
         let session = sessions.find(s => s.id === currentSessionId);
+        const titleSource = displayTitle || text;
         if (!session) {
-            currentSessionId = 'session_' + Date.now();
+            currentSessionId = currentSessionId || ('session_' + Date.now());
             session = {
                 id: currentSessionId,
-                title: text.slice(0, 30) + (text.length > 30 ? '...' : ''),
+                title: titleSource.slice(0, 30) + (titleSource.length > 30 ? '...' : ''),
                 model: selectedModel,
                 updated_at: new Date().toISOString(),
                 messages: []
@@ -752,11 +881,11 @@ document.addEventListener('DOMContentLoaded', () => {
             sessions.unshift(session);
         }
 
-        // Add user turn to session history
+        // Add user turn to local session history
         session.messages.push({ role: 'user', content: text });
         session.updated_at = new Date().toISOString();
         saveStoredSessions(sessions);
-        renderSavedSessions();
+        await renderSavedSessions();
 
         const contentEl = createAssistantStreamingMessage();
         let fullResponse = '';
@@ -782,6 +911,25 @@ document.addEventListener('DOMContentLoaded', () => {
                 const decoder = new TextDecoder('utf-8');
                 let buffer = '';
 
+                const processSseLine = (rawLine) => {
+                    const trimmed = rawLine.trim();
+                    if (!trimmed || !trimmed.startsWith('data:')) return;
+                    const eventData = trimmed.slice(5).trim();
+                    if (eventData === '[DONE]') return;
+
+                    try {
+                        const parsed = JSON.parse(eventData);
+                        if (parsed.type === 'token' && parsed.token) {
+                            fullResponse += parsed.token;
+                            contentEl.innerHTML = parseMarkdown(fullResponse) + '<span class="typing-cursor">▋</span>';
+                            scrollToBottom();
+                        } else if (parsed.type === 'meta' && parsed.session_id) {
+                            currentSessionId = parsed.session_id;
+                            session.id = currentSessionId;
+                        }
+                    } catch (pe) {}
+                };
+
                 while (true) {
                     const { done, value } = await reader.read();
                     if (done) break;
@@ -791,31 +939,20 @@ document.addEventListener('DOMContentLoaded', () => {
                     buffer = lines.pop();
 
                     for (const line of lines) {
-                        const trimmed = line.trim();
-                        if (!trimmed || !trimmed.startsWith('data:')) continue;
-                        const eventData = trimmed.slice(5).trim();
-                        if (eventData === '[DONE]') break;
-
-                        try {
-                            const parsed = JSON.parse(eventData);
-                            if (parsed.type === 'token' && parsed.token) {
-                                fullResponse += parsed.token;
-                                contentEl.innerHTML = parseMarkdown(fullResponse) + '<span class="typing-cursor">▋</span>';
-                                scrollToBottom();
-                            } else if (parsed.type === 'meta' && parsed.session_id) {
-                                currentSessionId = parsed.session_id;
-                                session.id = currentSessionId;
-                            }
-                        } catch (pe) {}
+                        processSseLine(line);
                     }
+                }
+                if (buffer.trim()) {
+                    processSseLine(buffer);
                 }
 
                 contentEl.innerHTML = parseMarkdown(fullResponse);
+                highlightCodeBlocks(contentEl);
                 scrollToBottom();
 
                 session.messages.push({ role: 'assistant', content: fullResponse });
                 saveStoredSessions(sessions);
-                renderSavedSessions();
+                await renderSavedSessions();
 
             } catch (err) {
                 console.warn('Backend proxy chat failed, trying direct local connection:', err);
@@ -831,7 +968,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     async function streamDirectChat(text, selectedModel, session, sessions, contentEl) {
         // Build system prompt with Frontier Memories
-        const memories = getStoredMemories();
+        const memories = await fetchActiveMemories();
         let memoryInstruction = '';
         if (memories.length > 0) {
             const memoryLines = memories.map(m => `- ${m.fact}`).join('\n');
@@ -869,6 +1006,25 @@ document.addEventListener('DOMContentLoaded', () => {
             const decoder = new TextDecoder('utf-8');
             let buffer = '';
 
+            const processOllamaLine = (rawLine) => {
+                if (!rawLine.trim()) return;
+                try {
+                    const chunk = JSON.parse(rawLine);
+                    if (chunk.error) {
+                        throw new Error(chunk.error);
+                    }
+                    const token = chunk.message ? chunk.message.content : '';
+                    if (token) {
+                        fullResponse += token;
+                        contentEl.innerHTML = parseMarkdown(fullResponse) + '<span class="typing-cursor">▋</span>';
+                        scrollToBottom();
+                    }
+                } catch (e) {
+                    if (e instanceof SyntaxError) return;
+                    throw e;
+                }
+            };
+
             while (true) {
                 const { done, value } = await reader.read();
                 if (done) break;
@@ -878,36 +1034,30 @@ document.addEventListener('DOMContentLoaded', () => {
                 buffer = lines.pop();
 
                 for (const line of lines) {
-                    if (!line.trim()) continue;
-                    try {
-                        const chunk = JSON.parse(line);
-                        const token = chunk.message ? chunk.message.content : '';
-                        if (token) {
-                            fullResponse += token;
-                            contentEl.innerHTML = parseMarkdown(fullResponse) + '<span class="typing-cursor">▋</span>';
-                            scrollToBottom();
-                        }
-                        if (chunk.done) break;
-                    } catch (e) {}
+                    processOllamaLine(line);
                 }
+            }
+            if (buffer.trim()) {
+                processOllamaLine(buffer);
             }
 
             // Finish stream
             contentEl.innerHTML = parseMarkdown(fullResponse);
+            highlightCodeBlocks(contentEl);
             scrollToBottom();
 
             // Save assistant turn
             session.messages.push({ role: 'assistant', content: fullResponse });
             saveStoredSessions(sessions);
-            renderSavedSessions();
+            await renderSavedSessions();
 
         } catch (err) {
             console.error('Chat execution error:', err);
             contentEl.innerHTML = `
                 <div style="color: #eb5757; background: rgba(235, 87, 87, 0.1); padding: 12px; border-radius: 8px; border: 1px solid rgba(235, 87, 87, 0.3);">
-                    <strong><i class="fa-solid fa-triangle-exclamation"></i> Could not reach local model at ${ollamaEndpoint}</strong><br>
+                    <strong><i class="fa-solid fa-triangle-exclamation"></i> Could not reach local model at ${escapeHtml(ollamaEndpoint)}</strong><br>
                     <span style="font-size: 13px; color: var(--text-secondary); margin-top: 4px; display: inline-block;">
-                        ${err.message}. If running from a live web link, ensure you have enabled <code>OLLAMA_ORIGINS="*"</code> in your local terminal, or start the local server with <code>python backend/main.py</code>.
+                        ${escapeHtml(err.message)}. If running from a live web link, ensure you have enabled <code>OLLAMA_ORIGINS="*"</code> in your local terminal, or start the local server with <code>python backend/main.py</code>.
                     </span>
                 </div>
             `;
@@ -931,12 +1081,73 @@ document.addEventListener('DOMContentLoaded', () => {
         sendMessage(text);
     }
 
+    async function handleFileAttachment(e) {
+        const file = e.target.files && e.target.files[0];
+        if (!file || isGenerating) return;
+        e.target.value = '';
+
+        const lowerName = file.name.toLowerCase();
+        if (!lowerName.endsWith('.txt') && !lowerName.endsWith('.pdf')) {
+            welcomeScreen.style.display = 'none';
+            messagesWrapper.style.display = 'flex';
+            addMessageToUI('Only `.pdf` and `.txt` documents are supported.', 'assistant');
+            return;
+        }
+
+        if (!modelSelect.value) {
+            welcomeScreen.style.display = 'none';
+            messagesWrapper.style.display = 'flex';
+            addMessageToUI('Please connect to Ollama and select a model before attaching a document.', 'assistant');
+            return;
+        }
+
+        welcomeScreen.style.display = 'none';
+        messagesWrapper.style.display = 'flex';
+
+        try {
+            let extractedText = '';
+            if (lowerName.endsWith('.txt')) {
+                extractedText = (await file.text()).slice(0, 8000);
+            } else {
+                const formData = new FormData();
+                formData.append('file', file);
+                const resp = await fetch('/api/extract-text', {
+                    method: 'POST',
+                    body: formData
+                });
+                if (!resp.ok) {
+                    let detail = `Server returned HTTP ${resp.status}`;
+                    try {
+                        const errJson = await resp.json();
+                        if (errJson.detail) detail = errJson.detail;
+                    } catch (je) {}
+                    throw new Error(detail);
+                }
+                const data = await resp.json();
+                extractedText = (data.text || '').slice(0, 8000);
+            }
+
+            if (!extractedText.trim()) {
+                addMessageToUI(`The file "${escapeHtml(file.name)}" appears to be empty or unreadable.`, 'assistant');
+                return;
+            }
+
+            const userLabel = `[Attached document: ${file.name}]`;
+            const promptText = `I attached the document '${file.name}'. Summarize it briefly and ask how you can assist with it.\n\n--- Document Content ---\n${extractedText}`;
+            addMessageToUI(userLabel, 'user');
+            await sendMessage(promptText, userLabel);
+        } catch (err) {
+            console.error('File attachment error:', err);
+            addMessageToUI(`Failed to process "${escapeHtml(file.name)}": ${escapeHtml(err.message)}`, 'assistant');
+        }
+    }
+
     // =====================================================================
-    // PERSISTENT FRONTIER MEMORY MANAGEMENT (CLIENT-SIDE)
+    // PERSISTENT FRONTIER MEMORY MANAGEMENT (SQLITE + CLIENT FALLBACK)
     // =====================================================================
 
-    function renderMemories() {
-        const memories = getStoredMemories();
+    async function renderMemories() {
+        const memories = await fetchActiveMemories();
         memoryList.innerHTML = '';
 
         if (memories.length > 0) {
@@ -944,8 +1155,8 @@ document.addEventListener('DOMContentLoaded', () => {
                 const item = document.createElement('div');
                 item.className = 'memory-item';
                 item.innerHTML = `
-                    <span>${mem.fact}</span>
-                    <button class="memory-del-btn" title="Delete memory" data-id="${mem.id}">
+                    <span>${escapeHtml(mem.fact)}</span>
+                    <button class="memory-del-btn" title="Delete memory" data-id="${escapeHtml(mem.id)}">
                         <i class="fa-solid fa-trash-can"></i>
                     </button>
                 `;
@@ -959,24 +1170,47 @@ document.addEventListener('DOMContentLoaded', () => {
         }
     }
 
-    function addMemory(fact) {
-        if (!fact.trim()) return;
+    async function addMemory(fact) {
+        const cleanFact = fact.trim();
+        if (!cleanFact) return;
+
+        if (connectionMode === 'backend_proxy') {
+            try {
+                const resp = await fetch('/api/memories', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ fact: cleanFact, category: 'general' })
+                });
+                if (resp.ok) {
+                    newMemoryInput.value = '';
+                    await renderMemories();
+                    return;
+                }
+            } catch (e) {}
+        }
+
         const memories = getStoredMemories();
         memories.unshift({
             id: 'mem_' + Date.now(),
-            fact: fact.trim(),
+            fact: cleanFact,
             created_at: new Date().toISOString()
         });
         saveStoredMemories(memories);
         newMemoryInput.value = '';
-        renderMemories();
+        await renderMemories();
     }
 
-    function deleteMemory(memId) {
+    async function deleteMemory(memId) {
+        if (connectionMode === 'backend_proxy') {
+            try {
+                await fetch(`/api/memories/${encodeURIComponent(memId)}`, { method: 'DELETE' });
+            } catch (e) {}
+        }
+
         let memories = getStoredMemories();
         memories = memories.filter(m => m.id !== memId);
         saveStoredMemories(memories);
-        renderMemories();
+        await renderMemories();
     }
 
     // =====================================================================
@@ -1006,6 +1240,13 @@ document.addEventListener('DOMContentLoaded', () => {
         if (messageInput.value.trim() !== '') handleSend();
     });
 
+    if (fileUploadBtn && hiddenFileInput) {
+        fileUploadBtn.addEventListener('click', () => {
+            hiddenFileInput.click();
+        });
+        hiddenFileInput.addEventListener('change', handleFileAttachment);
+    }
+
     newChatBtn.addEventListener('click', () => {
         currentSessionId = null;
         welcomeScreen.style.display = 'flex';
@@ -1019,7 +1260,8 @@ document.addEventListener('DOMContentLoaded', () => {
     modelSelect.addEventListener('change', (e) => {
         const sel = e.target.value;
         if (sel) {
-            headerModelTitle.innerHTML = `${sel} <span class="model-badge">${badgeForModel(sel)}</span>`;
+            localStorage.setItem('localmind_selected_model', sel);
+            headerModelTitle.innerHTML = `${escapeHtml(sel)} <span class="model-badge">${badgeForModel(sel)}</span>`;
         }
     });
 
@@ -1122,6 +1364,9 @@ document.addEventListener('DOMContentLoaded', () => {
         saveEndpointBtn.addEventListener('click', () => {
             let val = endpointInput.value.trim();
             if (!val) val = DEFAULT_OLLAMA_ENDPOINT;
+            if (!/^https?:\/\//i.test(val)) {
+                val = 'http://' + val;
+            }
             if (val.endsWith('/')) val = val.slice(0, -1);
             ollamaEndpoint = val;
             localStorage.setItem('localmind_ollama_endpoint', ollamaEndpoint);
