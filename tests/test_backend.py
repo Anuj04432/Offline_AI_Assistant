@@ -1,12 +1,14 @@
 """Unit tests for backend diagnostics, recommender, SQLite database, memory, and FastAPI endpoints."""
 
+import asyncio
+import json
 import pytest
 import uuid
 from fastapi.testclient import TestClient
 
 from backend.core.system_info import get_system_hardware, determine_hardware_tier
 from backend.core.recommender import get_recommendations, MODEL_CATALOG
-from backend.core.ollama_client import check_ollama_installation
+from backend.core.ollama_client import check_ollama_installation, stream_model_pull
 from backend.core.db import (
     create_or_update_conversation,
     get_all_conversations,
@@ -17,6 +19,7 @@ from backend.core.db import (
     get_all_memories,
     delete_user_memory,
 )
+import backend.main as backend_main
 from backend.main import app
 
 
@@ -168,3 +171,136 @@ def test_api_memories_endpoints():
     # 4. Confirm deleted
     get_res2 = client.get("/api/memories")
     assert not any(m["id"] == mem_id for m in get_res2.json()["memories"])
+
+
+def test_health_endpoint():
+    """Verify /health returns healthy status."""
+    client = TestClient(app)
+    res = client.get("/health")
+    assert res.status_code == 200
+    assert res.json()["status"] == "healthy"
+
+
+def test_api_chat_client_session_id_no_fk_crash(monkeypatch):
+    """Verify passing a client-generated unseen session_id does not trigger SQLite FK failure."""
+    async def mock_chat_once(model, messages):
+        return "Mocked local reply"
+
+    monkeypatch.setattr(backend_main, "chat_once", mock_chat_once)
+
+    client = TestClient(app)
+    custom_session = f"session_{uuid.uuid4()}"
+    res = client.post(
+        "/api/chat",
+        json={
+            "message": "Hello from client ID",
+            "model": "qwen2.5-coder:7b",
+            "session_id": custom_session,
+            "stream": False,
+        },
+    )
+    assert res.status_code == 200
+    data = res.json()
+    assert data["session_id"] == custom_session
+    assert data["response"] == "Mocked local reply"
+
+    msgs = get_conversation_messages(custom_session)
+    assert len(msgs) == 2
+    assert msgs[0]["content"] == "Hello from client ID"
+    assert msgs[1]["content"] == "Mocked local reply"
+
+    del_res = client.delete(f"/api/sessions/{custom_session}")
+    assert del_res.status_code == 200
+
+
+def test_api_chat_stream_error_not_persisted(monkeypatch):
+    """Verify streaming transport error messages are not persisted to SQLite chat history."""
+    async def mock_stream_chat_tokens(model, messages):
+        yield "[Error connecting to Ollama at ['http://127.0.0.1:11434']: Connection refused]"
+
+    monkeypatch.setattr(backend_main, "stream_chat_tokens", mock_stream_chat_tokens)
+
+    client = TestClient(app)
+    session_id = f"session_{uuid.uuid4()}"
+    res = client.post(
+        "/api/chat",
+        json={
+            "message": "Test error isolation",
+            "model": "qwen2.5-coder:7b",
+            "session_id": session_id,
+            "stream": True,
+        },
+    )
+    assert res.status_code == 200
+    assert "[DONE]" in res.text
+
+    msgs = get_conversation_messages(session_id)
+    assert len(msgs) == 1
+    assert msgs[0]["role"] == "user"
+
+    delete_conversation_by_id(session_id)
+
+
+def test_api_extract_text_txt_and_validation():
+    """Verify stateless /api/extract-text handles valid TXT and rejects invalid/empty uploads."""
+    client = TestClient(app)
+
+    res_ok = client.post(
+        "/api/extract-text",
+        files={"file": ("sample.txt", b"LocalMind offline test content", "text/plain")},
+    )
+    assert res_ok.status_code == 200
+    assert res_ok.json()["filename"] == "sample.txt"
+    assert "LocalMind offline test content" in res_ok.json()["text"]
+
+    res_bad_ext = client.post(
+        "/api/extract-text",
+        files={"file": ("malware.exe", b"MZ...", "application/octet-stream")},
+    )
+    assert res_bad_ext.status_code == 400
+
+    res_empty = client.post(
+        "/api/extract-text",
+        files={"file": ("empty.txt", b"   ", "text/plain")},
+    )
+    assert res_empty.status_code == 400
+
+
+def test_stream_model_pull_error_propagation(monkeypatch):
+    """Verify Ollama NDJSON error chunks during model pull yield error status."""
+    import backend.core.ollama_client as oc
+
+    class DummyStreamResp:
+        status_code = 200
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        async def aiter_lines(self):
+            yield json.dumps({"error": "pull model manifest: file does not exist"})
+
+    class DummyClient:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb):
+            return False
+
+        def stream(self, *args, **kwargs):
+            return DummyStreamResp()
+
+    monkeypatch.setattr(oc.httpx, "AsyncClient", DummyClient)
+
+    async def collect():
+        return [chunk async for chunk in stream_model_pull("nonexistent:model")]
+
+    chunks = asyncio.run(collect())
+    assert len(chunks) == 1
+    assert chunks[0]["status"] == "error"
+    assert "file does not exist" in chunks[0]["error"]
