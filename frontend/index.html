@@ -151,13 +151,18 @@
                                 <i class="fa-regular fa-copy"></i>
                             </button>
                         </div>
-                        <span style="font-size: 11px; color: var(--text-secondary); display: block;">Run in PowerShell once, restart Ollama (<code>ollama serve</code>), then click Re-check below.</span>
+                        <span style="font-size: 11px; color: var(--text-secondary); display: block;">
+                            Run once in PowerShell (Mac/Linux: <code>export OLLAMA_ORIGINS="*"</code>), <strong>quit Ollama from the system tray and reopen it</strong>, and allow any browser local-network permission prompt before clicking Re-check below.
+                        </span>
                     </div>
 
                     <div class="card-actions">
                         <button class="btn primary-btn" id="retryServiceBtn">
                             <i class="fa-solid fa-bolt"></i> Re-check Local Connection
                         </button>
+                        <a href="https://ollama.com/download" target="_blank" rel="noopener noreferrer" class="btn secondary-btn">
+                            <i class="fa-solid fa-download"></i> Install Ollama
+                        </a>
                     </div>
                 </div>
             </section>
@@ -250,7 +255,7 @@
             </div>
             <div class="modal-body">
                 <p class="modal-desc">
-                    These are persistent memories stored in your local SQLite database (<code>localmind.db</code>). LocalMind automatically injects these into every chat prompt so the AI remembers your preferences across sessions.
+                    Persistent memories are stored locally (in SQLite <code>localmind.db</code> when running the local backend, or privately in your browser on hosted links) and injected into every chat prompt for cross-session personalization.
                 </p>
 
                 <div class="add-memory-row">
